@@ -3,7 +3,12 @@ import express from "express";
 import { prisma } from "./db";
 import { BadRequestError, UnauthorizedError } from "./errors";
 import { isIdentityAllowed } from "./auth";
-import { isNativeReturnTo, issueNativeAuthCode, nativeRedirectUrl } from "./native-auth";
+import {
+  isNativeReturnTo,
+  issueNativeAuthCode,
+  nativeCodeChallenge,
+  nativeRedirectUrl,
+} from "./native-auth";
 import * as crypto from "crypto";
 
 const API_HOSTNAME = process.env.API_HOSTNAME;
@@ -170,8 +175,13 @@ export const Callback = async (req: express.Request, res: express.Response) => {
   if (isNativeReturnTo(returnTo)) {
     // Hand the session to the native app through a one-time code, and leave
     // no session behind in the browser that ran the sign-in.
-    const code = issueNativeAuthCode({ id_token: tokenSet.id_token });
+    // The session never stays in the browser, even when the app's returnTo
+    // turns out to lack a challenge.
     req.session = null;
+    const code = issueNativeAuthCode({
+      id_token: tokenSet.id_token,
+      code_challenge: nativeCodeChallenge(returnTo),
+    });
     return res.redirect(nativeRedirectUrl(returnTo, code));
   }
   return res.redirect(returnTo);
