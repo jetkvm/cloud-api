@@ -1,39 +1,31 @@
 import { Request, Response } from "express";
+import type { Prisma } from "@prisma/client";
 import { prisma } from "./db";
-import { BadRequestError, InternalServerError, NotFoundError } from "./errors";
+import { BadRequestError, ConflictError, InternalServerError, NotFoundError } from "./errors";
+import type { ReleaseSyncRunner } from "./release-sync";
 import semver from "semver";
 
-import {
-  GetObjectCommand,
-  HeadObjectCommand,
-  ListObjectsV2Command,
-  S3Client,
-} from "@aws-sdk/client-s3";
+import { GetObjectCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
 import { LRUCache } from "lru-cache";
+import { baseUrl, bucketName, s3Client, s3ObjectExists, versionHasSkuSupport } from "./s3";
 
 import {
   getDeviceRolloutBucket,
   objectKeyFromArtifactUrl,
   streamToString,
   toSemverRange,
-  verifyHash,
 } from "./helpers";
 import { z, ZodError } from "zod";
-
-const DEFAULT_SKU = "jetkvm-v2";
-type ReleaseType = "app" | "system";
-
-/**
- * Recovery image filename per SKU. eMMC variants are flashed via DFU + the
- * Rockchip upgrade tool (RKDevTool format), while SDMMC variants are written
- * to a microSD with balenaEtcher (dd-format zip). Add a new SKU here when
- * shipping a new hardware variant; unmapped SKUs are rejected so a typo
- * doesn't silently fall back to the wrong artifact.
- */
-const RECOVERY_ARTIFACT_BY_SKU: Record<string, string> = {
-  "jetkvm-v2": "update.img",
-  "jetkvm-v2-sdmmc": "update_sd.img.zip",
-};
+import {
+  DEFAULT_SKU,
+  artifactFor,
+  isKnownSku,
+  legacyCompatibleSkus,
+  otaArtifacts,
+  OTA_PREFIXES,
+  type OtaKind,
+  type Artifact,
+} from "./skus";
 
 /** Query param schema builders for common patterns */
 const queryString = () =>
@@ -50,7 +42,8 @@ const querySku = () =>
   z
     .string()
     .optional()
-    .transform(v => v || DEFAULT_SKU);
+    .transform(v => v || DEFAULT_SKU)
+    .refine(isKnownSku, { error: issue => `Unknown SKU "${issue.input}"` });
 
 /**
  * Schema for redirect endpoints (RetrieveLatestApp, RetrieveLatestSystemRecovery).
@@ -81,8 +74,12 @@ type RetrieveQuery = z.infer<typeof retrieveQuerySchema>;
  * Parses query parameters and converts ZodError to BadRequestError.
  */
 function parseQuery<T>(schema: z.ZodSchema<T>, req: Request): T {
+  return parseOrBadRequest(schema, req.query);
+}
+
+function parseOrBadRequest<T>(schema: z.ZodSchema<T>, input: unknown): T {
   try {
-    return schema.parse(req.query);
+    return schema.parse(input);
   } catch (error) {
     if (error instanceof ZodError) {
       const message = error.issues.map((e: z.ZodIssue) => e.message).join(", ");
@@ -96,8 +93,6 @@ export interface ReleaseMetadata {
   version: string;
   url: string;
   hash: string;
-  _cachedAt?: number;
-  _maxSatisfying?: string;
 }
 
 interface DbRelease {
@@ -108,15 +103,6 @@ interface DbRelease {
     hash: string;
   }[];
 }
-
-const s3Client = new S3Client({
-  endpoint: process.env.R2_ENDPOINT!,
-  credentials: {
-    accessKeyId: process.env.R2_ACCESS_KEY_ID!,
-    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
-  },
-  region: "auto",
-});
 
 const releaseCache = new LRUCache<string, ReleaseMetadata>({
   max: 1000,
@@ -142,47 +128,16 @@ export function clearCaches() {
   sigUrlCache.clear();
 }
 
-const bucketName = process.env.R2_BUCKET;
-const baseUrl = process.env.R2_CDN_URL;
-
 /**
- * Checks if an object exists in S3/R2 by attempting a HeadObjectCommand.
- * Returns true if the object exists, false otherwise.
+ * The one error for "this version ships no artifact for this SKU", whichever
+ * path detects it: a skus/ folder without this SKU, a pre-SKU version asked
+ * for by non-default hardware, or a DB release with no compatible artifact.
  */
-async function s3ObjectExists(key: string): Promise<boolean> {
-  try {
-    await s3Client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }));
-    return true;
-  } catch (error: any) {
-    // HeadObjectCommand throws NotFound, but some S3-compatible stores (like R2) may throw NoSuchKey
-    if (
-      error.name === "NotFound" ||
-      error.name === "NoSuchKey" ||
-      error.$metadata?.httpStatusCode === 404
-    ) {
-      return false;
-    }
-    throw error;
-  }
+function noArtifactForSku(version: string, sku: string): NotFoundError {
+  return new NotFoundError(`Version ${version} has no artifact for SKU "${sku}"`);
 }
 
-/**
- * Checks if a version was uploaded with SKU folder structure.
- * Returns true if any skus/ subfolder exists for this version.
- */
-async function versionHasSkuSupport(
-  prefix: "app" | "system",
-  version: string,
-): Promise<boolean> {
-  const response = await s3Client.send(
-    new ListObjectsV2Command({
-      Bucket: bucketName,
-      Prefix: `${prefix}/${version}/skus/`,
-      MaxKeys: 1,
-    }),
-  );
-  return (response.Contents?.length ?? 0) > 0;
-}
+const objectExists = (key: string) => s3ObjectExists(s3Client, bucketName, key);
 
 /**
  * Resolves the artifact path for a given version and SKU.
@@ -192,45 +147,42 @@ async function versionHasSkuSupport(
  *   - Fails if the requested SKU is not available
  *
  * For legacy versions (no skus/ folder):
- *   - Returns legacy path for default SKU
- *   - Fails for non-default SKUs because legacy firmware predates
+ *   - Returns legacy path for SKUs that predate the SKU layout, if the file exists
+ *   - Fails for every other SKU because legacy firmware predates
  *     that hardware and may not be compatible
  *
- * @param prefix - The prefix folder ("app" or "system")
+ * @param prefix - The R2 folder the artifact lives under
  * @param version - The version string
  * @param sku - SKU identifier (defaults to jetkvm-v2 from schema)
- * @param artifactOverride - Optional artifact name override (defaults based on prefix)
+ * @param file - The artifact's file name
  */
 async function resolveArtifactPath(
-  prefix: "app" | "system",
+  prefix: string,
   version: string,
   sku: string,
-  artifactOverride?: string,
+  file: string,
 ): Promise<string> {
-  const artifact = artifactOverride ?? (prefix === "app" ? "jetkvm_app" : "system.tar");
+  if (await versionHasSkuSupport(s3Client, bucketName, prefix, version)) {
+    const skuPath = `${prefix}/${version}/skus/${sku}/${file}`;
 
-  if (await versionHasSkuSupport(prefix, version)) {
-    const skuPath = `${prefix}/${version}/skus/${sku}/${artifact}`;
-
-    if (await s3ObjectExists(skuPath)) {
+    if (await objectExists(skuPath)) {
       return skuPath;
     }
 
-    throw new NotFoundError(`SKU "${sku}" is not available for version ${version}`);
+    throw noArtifactForSku(version, sku);
   }
 
   // SKU defaults to "jetkvm-v2" via zod schema when not provided.
   //
-  // For legacy versions (pre-SKU folder structure), we only serve the default SKU.
-  // This prevents newer hardware variants from rolling back to old firmware
-  // that may not have compatible binaries for their hardware.
-  if (sku === DEFAULT_SKU) {
-    return `${prefix}/${version}/${artifact}`;
+  // For legacy versions (pre-SKU folder structure), we only serve the SKUs
+  // that predate the layout. This prevents newer hardware variants from
+  // rolling back to old firmware that may not have compatible binaries.
+  const legacyPath = `${prefix}/${version}/${file}`;
+  if (legacyCompatibleSkus(prefix).includes(sku) && (await objectExists(legacyPath))) {
+    return legacyPath;
   }
 
-  throw new NotFoundError(
-    `Version ${version} predates SKU support and cannot serve SKU "${sku}"`,
-  );
+  throw noArtifactForSku(version, sku);
 }
 
 /**
@@ -238,18 +190,18 @@ async function resolveArtifactPath(
  * Results are cached for 5 minutes.
  */
 async function resolveSigUrl(
-  prefix: "app" | "system",
+  artifact: Artifact,
   version: string,
   sku: string,
 ): Promise<string | undefined> {
-  const cacheKey = `${prefix}-${version}-${sku}`;
+  const cacheKey = `${artifact.prefix}-${version}-${sku}`;
   const cached = sigUrlCache.get(cacheKey);
   if (cached !== undefined) return cached === MISSING_SIG_URL ? undefined : cached;
 
   try {
-    const path = await resolveArtifactPath(prefix, version, sku);
+    const path = await resolveArtifactPath(artifact.prefix, version, sku, artifact.file);
     const sigKey = `${path}.sig`;
-    if (await s3ObjectExists(sigKey)) {
+    if (await objectExists(sigKey)) {
       const url = `${baseUrl}/${sigKey}`;
       sigUrlCache.set(cacheKey, url);
       return url;
@@ -273,131 +225,126 @@ async function resolveSigUrl(
  * Transient S3 errors are logged but don't block the response — sigUrl is optional.
  */
 async function enrichWithSigUrls(release: Release, sku: string): Promise<void> {
-  const [appSigUrl, systemSigUrl] = await Promise.all([
-    release.appVersion
-      ? resolveSigUrl("app", release.appVersion, sku).catch(e => {
-          console.error(`Failed to resolve app sig URL for ${release.appVersion}:`, e);
-          return undefined;
-        })
-      : undefined,
-    release.systemVersion
-      ? resolveSigUrl("system", release.systemVersion, sku).catch(e => {
-          console.error(
-            `Failed to resolve system sig URL for ${release.systemVersion}:`,
-            e,
-          );
-          return undefined;
-        })
-      : undefined,
-  ]);
-  if (appSigUrl) release.appSigUrl = appSigUrl;
-  if (systemSigUrl) release.systemSigUrl = systemSigUrl;
+  await Promise.all(
+    otaArtifacts(sku).map(async ({ kind, prefix, file }) => {
+      const version = release[`${kind}Version`];
+      if (!version) return;
+      try {
+        const sigUrl = await resolveSigUrl({ prefix, file }, version, sku);
+        if (sigUrl) release[`${kind}SigUrl`] = sigUrl;
+      } catch (e) {
+        console.error(`Failed to resolve ${kind} sig URL for ${version}:`, e);
+      }
+    }),
+  );
+}
+
+/** Versions checked, newest first, before newestVersionWithArtifact gives up. */
+const MAX_FALLBACK_VERSIONS = 5;
+
+/**
+ * The newest version under the artifact's prefix that satisfies the range and
+ * has the artifact for the SKU, and that artifact's path. A version without a
+ * build for the SKU is skipped, as the stable path skips releases without a
+ * compatible artifact, so a SKU missing from one upload does not hide older ones.
+ * Only the newest `maxVersions` matching versions are checked.
+ */
+async function newestVersionWithArtifact(
+  { prefix, file }: Artifact,
+  sku: string,
+  range: string,
+  includePrerelease: boolean,
+  maxVersions = MAX_FALLBACK_VERSIONS,
+): Promise<{ version: string; path: string }> {
+  const response = await s3Client.send(
+    new ListObjectsV2Command({ Bucket: bucketName, Prefix: `${prefix}/`, Delimiter: "/" }),
+  );
+
+  const versions = (response.CommonPrefixes ?? [])
+    .map(cp => cp.Prefix!.split("/")[1])
+    .filter(v => v && semver.valid(v));
+  if (versions.length === 0) {
+    throw new NotFoundError(`No versions found under prefix ${prefix}`);
+  }
+
+  const candidates = semver.rsort(
+    versions.filter(v => semver.satisfies(v, range, { includePrerelease })),
+  );
+  if (candidates.length === 0) {
+    throw new NotFoundError(`No version found under prefix ${prefix} that satisfies ${range}`);
+  }
+
+  // Each version costs one or two S3 calls and a miss is not cached, so the
+  // walk is short: a version without the SKU's build is an upload mistake,
+  // not something that runs for many versions.
+  for (const version of candidates.slice(0, maxVersions)) {
+    try {
+      return { version, path: await resolveArtifactPath(prefix, version, sku, file) };
+    } catch (error) {
+      if (!(error instanceof NotFoundError)) throw error;
+    }
+  }
+  throw noArtifactForSku(candidates[0], sku);
 }
 
 async function getLatestVersion(
-  prefix: "app" | "system",
+  artifact: Artifact,
   includePrerelease: boolean,
   maxSatisfying: string = "*",
   sku: string,
 ): Promise<ReleaseMetadata> {
-  const cacheKey = `${prefix}-${includePrerelease}-${maxSatisfying}-${sku}`;
+  const cacheKey = `${artifact.prefix}-${includePrerelease}-${maxSatisfying}-${sku}`;
   const cached = releaseCache.get(cacheKey);
   if (cached) return cached;
 
-  const listCommand = new ListObjectsV2Command({
-    Bucket: bucketName,
-    Prefix: prefix + "/",
-    Delimiter: "/",
-  });
-
-  const response = await s3Client.send(listCommand);
-
-  if (!response.CommonPrefixes || response.CommonPrefixes.length === 0) {
-    throw new NotFoundError(`No versions found under prefix ${prefix}`);
-  }
-
-  // Extract version folder names
-  let versions = response.CommonPrefixes.map(cp => cp.Prefix!.split("/")[1])
-    .filter(Boolean)
-    .filter(v => semver.valid(v));
-
-  if (versions.length === 0) {
-    throw new NotFoundError(`No valid versions found under prefix ${prefix}`);
-  }
-
-  // Get the latest version, optionally including prerelease versions
-  const latestVersion = semver.maxSatisfying(versions, maxSatisfying, {
+  const { version, path } = await newestVersionWithArtifact(
+    artifact,
+    sku,
+    maxSatisfying,
     includePrerelease,
-  }) as string;
-  if (!latestVersion) {
-    throw new NotFoundError(
-      `No version found under prefix ${prefix} that satisfies ${maxSatisfying}`,
-    );
-  }
-
-  const selectedPath = await resolveArtifactPath(prefix, latestVersion, sku);
-  const url = `${baseUrl}/${selectedPath}`;
-
-  const hashResponse = await s3Client.send(
-    new GetObjectCommand({
-      Bucket: bucketName,
-      Key: `${selectedPath}.sha256`,
-    }),
   );
 
+  const hashResponse = await s3Client.send(
+    new GetObjectCommand({ Bucket: bucketName, Key: `${path}.sha256` }),
+  );
   const hash = await streamToString(hashResponse.Body);
 
-  // Cache the release metadata
-  const release: ReleaseMetadata = {
-    version: latestVersion,
-    url,
-    hash,
-    _cachedAt: Date.now(),
-    _maxSatisfying: maxSatisfying,
-  };
+  const release: ReleaseMetadata = { version, url: `${baseUrl}/${path}`, hash };
   releaseCache.set(cacheKey, release);
   return release;
 }
 
+/** Wire shape of the /releases response. Only these fields are serialized. */
 interface Release {
   appVersion: string;
   appUrl: string;
   appHash: string;
   appSigUrl?: string;
-  appCachedAt?: number;
-  appMaxSatisfying?: string;
 
   systemVersion: string;
   systemUrl: string;
   systemHash: string;
   systemSigUrl?: string;
-  systemCachedAt?: number;
-  systemMaxSatisfying?: string;
 }
 
-function setAppRelease(release: Release, appRelease: ReleaseMetadata) {
-  release.appVersion = appRelease.version;
-  release.appUrl = appRelease.url;
-  release.appHash = appRelease.hash;
-  release.appCachedAt = appRelease._cachedAt;
-  release.appMaxSatisfying = appRelease._maxSatisfying;
+type OtaReleases = Partial<Record<OtaKind, ReleaseMetadata>>;
+
+function setOtaRelease(release: Release, kind: OtaKind, metadata: ReleaseMetadata) {
+  release[`${kind}Version`] = metadata.version;
+  release[`${kind}Url`] = metadata.url;
+  release[`${kind}Hash`] = metadata.hash;
 }
 
-function setSystemRelease(release: Release, systemRelease: ReleaseMetadata) {
-  release.systemVersion = systemRelease.version;
-  release.systemUrl = systemRelease.url;
-  release.systemHash = systemRelease.hash;
-  release.systemCachedAt = systemRelease._cachedAt;
-  release.systemMaxSatisfying = systemRelease._maxSatisfying;
-}
-
-function toRelease(
-  appRelease?: ReleaseMetadata,
-  systemRelease?: ReleaseMetadata,
-): Release {
+/**
+ * Builds the response object. Artifacts a product does not ship are left out
+ * entirely: the device treats an absent one as "not offered".
+ */
+function toRelease(offers: OtaReleases): Release {
   const release: Partial<Release> = {};
-  if (appRelease) setAppRelease(release as Release, appRelease);
-  if (systemRelease) setSystemRelease(release as Release, systemRelease);
+  for (const kind of ["app", "system"] as const) {
+    const metadata = offers[kind];
+    if (metadata) setOtaRelease(release as Release, kind, metadata);
+  }
   return release as Release;
 }
 
@@ -411,7 +358,7 @@ async function resolveSigUrlFromArtifactUrl(
   const sigUrl = `${artifactUrl}.sig`;
   try {
     const sigKey = `${objectKeyFromArtifactUrl(artifactUrl)}.sig`;
-    if (await s3ObjectExists(sigKey)) {
+    if (await objectExists(sigKey)) {
       sigUrlCache.set(cacheKey, sigUrl);
       return sigUrl;
     }
@@ -434,20 +381,25 @@ async function addStableSigUrls(release: Release): Promise<void> {
   if (systemSigUrl) release.systemSigUrl = systemSigUrl;
 }
 
+type VersionConstraints = Record<OtaKind, string>;
+
 async function getReleaseFromS3(
   includePrerelease: boolean,
-  {
-    appVersion,
-    systemVersion,
-    sku,
-  }: { appVersion?: string; systemVersion?: string; sku: string },
+  sku: string,
+  constraints: VersionConstraints,
 ): Promise<Release> {
-  const [appRelease, systemRelease] = await Promise.all([
-    getLatestVersion("app", includePrerelease, appVersion, sku),
-    getLatestVersion("system", includePrerelease, systemVersion, sku),
-  ]);
-
-  return toRelease(appRelease, systemRelease);
+  const offers: OtaReleases = {};
+  await Promise.all(
+    otaArtifacts(sku).map(async ({ kind, prefix, file }) => {
+      offers[kind] = await getLatestVersion(
+        { prefix, file },
+        includePrerelease,
+        constraints[kind],
+        sku,
+      );
+    }),
+  );
+  return toRelease(offers);
 }
 
 async function isDeviceEligibleForLatestRelease(
@@ -475,36 +427,33 @@ function compatibleReleaseSelect(sku: string) {
   } as const;
 }
 
-function dbReleaseToMetadata(
-  release: DbRelease,
-  sku: string,
-  maxSatisfying?: string,
-): ReleaseMetadata {
+function dbReleaseToMetadata(release: DbRelease, sku: string): ReleaseMetadata {
   const artifact = release.artifacts[0];
   if (!artifact) {
-    throw new NotFoundError(
-      `Version ${release.version} predates SKU support and cannot serve SKU "${sku}"`,
-    );
+    throw noArtifactForSku(release.version, sku);
   }
 
   return {
     version: release.version,
     url: artifact.url,
     hash: artifact.hash,
-    _maxSatisfying: maxSatisfying,
   };
 }
 
-async function getDefaultRelease(type: ReleaseType, sku: string): Promise<DbRelease> {
+/**
+ * Newest fully rolled out release that ships a binary for the SKU, or null
+ * when there is none: the prefix's first release is still staged, or the SKU
+ * is new and its first build has not reached 100% yet. The caller decides
+ * whether the device is in the staged release's bucket before it needs this.
+ */
+async function getDefaultRelease(prefix: string, sku: string): Promise<DbRelease | null> {
   const rolledOutReleases = await prisma.release.findMany({
-    where: { type, rolloutPercentage: 100 },
+    where: { type: prefix, rolloutPercentage: 100 },
     select: compatibleReleaseSelect(sku),
   });
 
   if (rolledOutReleases.length === 0) {
-    throw new InternalServerError(
-      `No default release found for type ${type} and SKU "${sku}"`,
-    );
+    return null;
   }
 
   // Only consider releases that ship a binary for this SKU. Without this,
@@ -513,9 +462,7 @@ async function getDefaultRelease(type: ReleaseType, sku: string): Promise<DbRele
   const compatibleReleases = rolledOutReleases.filter(r => r.artifacts.length > 0);
 
   if (compatibleReleases.length === 0) {
-    throw new NotFoundError(
-      `No default ${type} release available for SKU "${sku}"`,
-    );
+    return null;
   }
 
   const latestVersion = semver.maxSatisfying(
@@ -527,29 +474,34 @@ async function getDefaultRelease(type: ReleaseType, sku: string): Promise<DbRele
 
   if (!latestDefaultRelease) {
     throw new InternalServerError(
-      `No default release found for type ${type} and SKU "${sku}"`,
+      `No default release found for type ${prefix} and SKU "${sku}"`,
     );
   }
 
   return latestDefaultRelease;
 }
 
-async function getLatestRelease(type: ReleaseType, sku: string): Promise<DbRelease> {
-  return getReleaseByRange(type, sku, "*");
+/**
+ * Newest release that is rolling out at all. A row at 0% is registered but
+ * not yet released, so it must not displace an older release mid-rollout.
+ */
+async function getLatestRelease(prefix: string, sku: string): Promise<DbRelease> {
+  return getReleaseByRange(prefix, sku, "*", { rolloutPercentage: { gt: 0 } });
 }
 
 async function getReleaseByRange(
-  type: ReleaseType,
+  prefix: string,
   sku: string,
   range: string,
+  where: Prisma.ReleaseWhereInput = {},
 ): Promise<DbRelease> {
   const releases = await prisma.release.findMany({
-    where: { type },
+    where: { type: prefix, ...where },
     select: compatibleReleaseSelect(sku),
   });
 
   if (releases.length === 0) {
-    throw new NotFoundError(`No release found for type ${type} and SKU "${sku}"`);
+    throw new NotFoundError(`No release found for type ${prefix} and SKU "${sku}"`);
   }
 
   const latestVersion = semver.maxSatisfying(
@@ -558,33 +510,60 @@ async function getReleaseByRange(
   ) as string;
 
   if (!latestVersion) {
-    throw new NotFoundError(`No ${type} release found that satisfies ${range}`);
+    throw new NotFoundError(`No ${prefix} release found that satisfies ${range}`);
   }
 
   const latestRelease = releases.find(r => r.version === latestVersion);
   if (!latestRelease) {
-    throw new NotFoundError(`No ${type} release found that satisfies ${range}`);
+    throw new NotFoundError(`No ${prefix} release found that satisfies ${range}`);
   }
 
   return latestRelease;
 }
 
+/**
+ * The release a background update check offers: the newest release that is
+ * rolling out, if the device is in its bucket and it has a build for the SKU,
+ * else the default (the newest 100% release with a build for the SKU). A
+ * staged release without a build for the SKU (e.g. a SKU-specific build has
+ * not shipped yet) keeps the default rather than 404 the whole request.
+ */
+async function rolledOutRelease(
+  prefix: string,
+  sku: string,
+  deviceId: string,
+): Promise<ReleaseMetadata> {
+  // Sequential on purpose: when the prefix has no releases at all, the 404
+  // from the latest lookup must win over the 500 from the default lookup.
+  const latest = await getLatestRelease(prefix, sku);
+  const fallback = await getDefaultRelease(prefix, sku);
+
+  const useLatest =
+    latest.artifacts.length > 0 &&
+    (await isDeviceEligibleForLatestRelease(latest.rolloutPercentage, deviceId));
+
+  const chosen = useLatest ? latest : fallback;
+  if (!chosen) {
+    throw new NotFoundError(`No ${prefix} release is rolled out yet for SKU "${sku}"`);
+  }
+  return dbReleaseToMetadata(chosen, sku);
+}
+
 export async function Retrieve(req: Request, res: Response) {
   const query = parseQuery(retrieveQuerySchema, req);
+  const { sku, deviceId } = query;
 
-  const appVersion = toSemverRange(query.appVersion);
-  const systemVersion = toSemverRange(query.systemVersion);
-  const skipRollout = appVersion !== "*" || systemVersion !== "*";
+  const artifacts = otaArtifacts(sku);
+  const constraints: VersionConstraints = {
+    app: toSemverRange(query.appVersion),
+    system: toSemverRange(query.systemVersion),
+  };
 
   // Prereleases are not imported into the DB by the stable sync script.
   if (query.prerelease) {
     let remoteRelease: Release;
     try {
-      remoteRelease = await getReleaseFromS3(query.prerelease, {
-        appVersion,
-        systemVersion,
-        sku: query.sku,
-      });
+      remoteRelease = await getReleaseFromS3(query.prerelease, sku, constraints);
     } catch (error) {
       console.error(error);
       if (error instanceof NotFoundError) {
@@ -593,66 +572,25 @@ export async function Retrieve(req: Request, res: Response) {
       throw new InternalServerError(`Failed to get the latest release from S3: ${error}`);
     }
 
-    await enrichWithSigUrls(remoteRelease, query.sku);
+    await enrichWithSigUrls(remoteRelease, sku);
     return res.json(remoteRelease);
   }
 
-  // Version-constrained stable requests skip rollout but still read DB metadata.
-  if (skipRollout) {
-    const responseJson = toRelease(
-      dbReleaseToMetadata(
-        await getReleaseByRange("app", query.sku, appVersion),
-        query.sku,
-        appVersion,
-      ),
-      dbReleaseToMetadata(
-        await getReleaseByRange("system", query.sku, systemVersion),
-        query.sku,
-        systemVersion,
-      ),
-    );
-    await addStableSigUrls(responseJson);
-    return res.json(responseJson);
-  }
-
-  const [latestAppRelease, latestSystemRelease, defaultAppRelease, defaultSystemRelease] =
-    await Promise.all([
-      getLatestRelease("app", query.sku),
-      getLatestRelease("system", query.sku),
-      getDefaultRelease("app", query.sku),
-      getDefaultRelease("system", query.sku),
-    ]);
-
-  // Background update checks follow rollout percentages so new releases roll
-  // out gradually. Devices outside the bucket fall back to the default (the
-  // newest 100%-rolled-out release). If the latest release lacks a compatible
-  // artifact for this SKU (e.g. a SKU-specific build hasn't shipped yet) we
-  // silently keep the default rather than 404 the whole request.
-  const responseJson = toRelease(
-    dbReleaseToMetadata(defaultAppRelease, query.sku),
-    dbReleaseToMetadata(defaultSystemRelease, query.sku),
+  // A pinned part (appVersion, systemVersion) gets the newest release in its
+  // range, rolled out or not. Every other part follows the rollout, as a
+  // background update check does, so pinning one part never offers an
+  // unreleased build of the other.
+  const offered: OtaReleases = {};
+  await Promise.all(
+    artifacts.map(async ({ kind, prefix }) => {
+      offered[kind] =
+        constraints[kind] === "*"
+          ? await rolledOutRelease(prefix, sku, deviceId)
+          : dbReleaseToMetadata(await getReleaseByRange(prefix, sku, constraints[kind]), sku);
+    }),
   );
 
-  if (
-    latestAppRelease.artifacts.length > 0 &&
-    (await isDeviceEligibleForLatestRelease(
-      latestAppRelease.rolloutPercentage,
-      query.deviceId,
-    ))
-  ) {
-    setAppRelease(responseJson, dbReleaseToMetadata(latestAppRelease, query.sku));
-  }
-
-  if (
-    latestSystemRelease.artifacts.length > 0 &&
-    (await isDeviceEligibleForLatestRelease(
-      latestSystemRelease.rolloutPercentage,
-      query.deviceId,
-    ))
-  ) {
-    setSystemRelease(responseJson, dbReleaseToMetadata(latestSystemRelease, query.sku));
-  }
-
+  const responseJson = toRelease(offered);
   await addStableSigUrls(responseJson);
 
   return res.json(responseJson);
@@ -681,132 +619,94 @@ function releaseCacheKey(prefix: string, query: LatestQuery): string {
   return `${prefix}-${query.prerelease ? "pre" : "stable"}-${query.sku}`;
 }
 
+/**
+ * 302 to the newest recovery image for the requested SKU. The product table
+ * says which prefix holds it and what it is called. The route keeps its
+ * historical name. Only the newest version counts: if it has no image for the
+ * SKU, the answer is 404 rather than an older image.
+ */
 export const RetrieveLatestSystemRecovery = cachedRedirect(
-  query => releaseCacheKey("system-recovery", query),
+  query => releaseCacheKey("recovery", query),
   async query => {
-    const recoveryArtifact = RECOVERY_ARTIFACT_BY_SKU[query.sku];
-    if (!recoveryArtifact) {
-      throw new BadRequestError(`Unsupported SKU "${query.sku}"`);
-    }
-
-    // Get the latest system recovery image from S3. It's stored in the system/ folder.
-    const listCommand = new ListObjectsV2Command({
-      Bucket: bucketName,
-      Prefix: "system/",
-      Delimiter: "/",
-    });
-    const response = await s3Client.send(listCommand);
-
-    // Extract version folder names
-    if (!response.CommonPrefixes || response.CommonPrefixes.length === 0) {
-      throw new NotFoundError(`No versions found under prefix system recovery image`);
-    }
-
-    // Get the latest version
-    const versions = response.CommonPrefixes.map(cp => cp.Prefix!.split("/")[1])
-      .filter(Boolean)
-      .filter(v => semver.valid(v));
-
-    const latestVersion = semver.maxSatisfying(versions, "*", {
-      includePrerelease: query.prerelease,
-    }) as string;
-
-    if (!latestVersion) {
-      throw new NotFoundError("No valid system recovery versions found");
-    }
-
-    // Resolve the artifact path with SKU support; the artifact filename
-    // depends on the SKU (eMMC = update.img, SDMMC = update_sd.img.zip).
-    const artifactPath = await resolveArtifactPath(
-      "system",
-      latestVersion,
-      query.sku,
-      recoveryArtifact,
-    );
-
-    const [firmwareFile, hashFile] = await Promise.all([
-      // TODO: store file hash using custom header to avoid extra request
-      s3Client.send(
-        new GetObjectCommand({
-          Bucket: bucketName,
-          Key: artifactPath,
-        }),
-      ),
-      s3Client.send(
-        new GetObjectCommand({
-          Bucket: bucketName,
-          Key: `${artifactPath}.sha256`,
-        }),
-      ),
-    ]);
-
-    if (!firmwareFile.Body || !hashFile.Body) {
-      throw new NotFoundError(
-        `No system recovery image or hash file not found for version ${latestVersion}`,
+    const recovery = artifactFor(query.sku, "recovery");
+    if (!recovery) {
+      throw new BadRequestError(
+        `SKU "${query.sku}" has no downloadable recovery image`,
       );
     }
 
-    await verifyHash(firmwareFile, hashFile, "system recovery image hash does not match");
-
-    console.log("system recovery image hash matches", latestVersion);
-
-    return `${baseUrl}/${artifactPath}`;
-  },
-);
-
-export const RetrieveLatestApp = cachedRedirect(
-  query => releaseCacheKey("app", query),
-  async query => {
-    // Get the latest version
-    const listCommand = new ListObjectsV2Command({
-      Bucket: bucketName,
-      Prefix: "app/",
-      Delimiter: "/",
-    });
-    const response = await s3Client.send(listCommand);
-
-    if (!response.CommonPrefixes || response.CommonPrefixes.length === 0) {
-      throw new NotFoundError("No app versions found");
-    }
-
-    const versions = response.CommonPrefixes.map(cp => cp.Prefix!.split("/")[1]).filter(
-      v => semver.valid(v),
+    const { path } = await newestVersionWithArtifact(
+      recovery,
+      query.sku,
+      "*",
+      query.prerelease,
+      1,
     );
-
-    const latestVersion = semver.maxSatisfying(versions, "*", {
-      includePrerelease: query.prerelease,
-    }) as string;
-
-    if (!latestVersion) {
-      throw new NotFoundError("No valid app versions found");
-    }
-
-    // Resolve the artifact path with SKU support
-    const artifactPath = await resolveArtifactPath("app", latestVersion, query.sku);
-
-    // Get the app file and its hash
-    const [appFile, hashFile] = await Promise.all([
-      s3Client.send(
-        new GetObjectCommand({
-          Bucket: bucketName,
-          Key: artifactPath,
-        }),
-      ),
-      s3Client.send(
-        new GetObjectCommand({
-          Bucket: bucketName,
-          Key: `${artifactPath}.sha256`,
-        }),
-      ),
-    ]);
-
-    if (!appFile.Body || !hashFile.Body) {
-      throw new NotFoundError(`App or hash file not found for version ${latestVersion}`);
-    }
-
-    await verifyHash(appFile, hashFile, "app hash does not match");
-
-    console.log("App hash matches", latestVersion);
-    return `${baseUrl}/${artifactPath}`;
+    return `${baseUrl}/${path}`;
   },
 );
+
+/**
+ * 302 to the newest over-the-air artifact of one kind for the requested SKU.
+ * Integrity is checked at publish time (the .sha256 sidecar is written by the
+ * release script, the sync script verifies hash and signature); here the
+ * object only has to exist. The product table
+ * says which prefix holds it, so the same URL serves every product. Used by
+ * build tooling (rv1106-system pulls the app binary into the system image)
+ * and by flashing scripts. Only the newest version counts: if it has no build
+ * for the SKU, the answer is 404, so a build fails instead of silently
+ * packaging an older one.
+ */
+function latestArtifactRedirect(kind: OtaKind) {
+  return cachedRedirect(
+    query => releaseCacheKey(kind, query),
+    async query => {
+      const artifact = artifactFor(query.sku, kind);
+      if (!artifact) {
+        throw new BadRequestError(`SKU "${query.sku}" has no ${kind} artifact`);
+      }
+
+      const { path } = await newestVersionWithArtifact(
+        artifact,
+        query.sku,
+        "*",
+        query.prerelease,
+        1,
+      );
+      return `${baseUrl}/${path}`;
+    },
+  );
+}
+
+export const RetrieveLatestApp = latestArtifactRedirect("app");
+
+const syncBodySchema = z
+  .object({
+    type: z.string().refine(type => OTA_PREFIXES.includes(type), "Unknown release type"),
+    version: z.string().min(1),
+  })
+  .partial()
+  .refine(
+    body => (body.type === undefined) === (body.version === undefined),
+    "type and version go together",
+  )
+  .transform(body =>
+    body.type && body.version ? { type: body.type, version: body.version } : undefined,
+  );
+
+/**
+ * POST /releases/sync: register every stable R2 version missing from the DB
+ * and answer with the per-outcome counts. With `{ type, version }` in the
+ * body, that one version skips the settle window: the caller vouches its
+ * last object is written. Every other version keeps it.
+ */
+export function Sync(runner: ReleaseSyncRunner) {
+  return async (req: Request, res: Response) => {
+    const settled = parseOrBadRequest(syncBodySchema, req.body ?? {});
+    const stats = await runner({ settled });
+    if (stats === "busy") {
+      throw new ConflictError("A release sync is already in progress");
+    }
+    return res.json(stats);
+  };
+}

@@ -1,29 +1,34 @@
-FROM node:21.1.0-alpine AS packages
-WORKDIR /usr/src/app
-
-COPY LICENSE /usr/src/app/
-COPY package.json /usr/src/app/
-COPY package-lock.json /usr/src/app/
-
-RUN npm install
-
-FROM packages AS builder
-WORKDIR /usr/src/app
-
-COPY . /usr/src/app/
-RUN npx prisma generate
-RUN npm run build
-
-FROM packages AS app
+FROM node:22.23.5-bookworm-slim AS base
 LABEL org.opencontainers.image.source="https://github.com/jetkvm/cloud-api"
 WORKDIR /usr/src/app
 
-COPY --from=builder /usr/src/app/prisma /usr/src/app/prisma
-COPY --from=builder /usr/src/app/node_modules/.prisma /usr/src/app/node_modules/.prisma
-COPY --from=builder /usr/src/app/dist /usr/src/app/dist
-COPY .env.example ./.env
+# Prisma needs OpenSSL at runtime; tini forwards SIGTERM to node as PID 1
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends openssl ca-certificates tini \
+  && rm -rf /var/lib/apt/lists/*
 
+FROM base AS build
+COPY package.json package-lock.json ./
+COPY prisma ./prisma
+RUN npm ci
+COPY tsconfig.json ./
+COPY src ./src
+# Type errors fail the build here instead of crashing the container at startup
+RUN npx prisma generate \
+  && npm run build \
+  && npm prune --omit=dev
+
+FROM base
 ENV NODE_ENV=production
 ENV PORT=3000
+COPY package.json ./
+COPY prisma ./prisma
+COPY --from=build /usr/src/app/node_modules ./node_modules
+COPY --from=build /usr/src/app/dist ./dist
+
+USER node
 EXPOSE 3000
-CMD ["node", "./dist/index.js"]
+HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["node", "-e", "fetch('http://localhost:' + process.env.PORT + '/healthz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "dist/index.js"]
