@@ -1,7 +1,6 @@
 // src/webrtc.ts
 
 import { MessageEvent, WebSocket, WebSocketServer } from "ws";
-import * as jose from "jose";
 import { prisma } from "./db";
 import { IncomingMessage } from "http";
 import { Socket } from "node:net";
@@ -9,10 +8,19 @@ import { Device } from "@prisma/client";
 import { Server, ServerResponse } from "node:http";
 import { cookieSessionMiddleware } from ".";
 import { getActiveSession } from "./auth";
+import { effectiveSku, normalizeSku } from "./skus";
+
+export interface DeviceConnection {
+  ws: WebSocket;
+  ip: string;
+  /** X-App-Version header, null for firmware that does not send it. */
+  version: string | null;
+  /** X-Device-SKU header after validation, null when absent or unknown. */
+  sku: string | null;
+}
 
 // Maintain the shared state
-export const activeConnections: Map<string, [WebSocket, string, string | null]> =
-  new Map(); //  [deviceWs, ip, version]
+export const activeConnections: Map<string, DeviceConnection> = new Map();
 export const inFlight: Set<string> = new Set();
 
 function toICEServers(str: string) {
@@ -21,14 +29,17 @@ function toICEServers(str: string) {
 
 export const iceServers = toICEServers(
   process.env.ICE_SERVERS ||
-    "stun.cloudflare.com:3478,stun:stun.l.google.com:19302,stun:stun1.l.google.com:5349",
+    "stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302,stun:stun1.l.google.com:5349",
 );
 
 // Helper function to update device last seen timestamp
+// Runs from socket event handlers, where a rejection would be unhandled
 async function updateDeviceLastSeen(id: string) {
-  const device = await prisma.device.findUnique({ where: { id } });
-  if (device) {
-    return prisma.device.update({ where: { id }, data: { lastSeen: new Date() } });
+  try {
+    // updateMany: the device may have been deleted while it disconnected
+    await prisma.device.updateMany({ where: { id }, data: { lastSeen: new Date() } });
+  } catch (error) {
+    console.error(`[Device] Could not record last seen for ${id}:`, error);
   }
 }
 
@@ -40,18 +51,24 @@ export function registerWebSocketRouter(
   server: Server<typeof IncomingMessage, typeof ServerResponse>,
 ) {
   server.on("upgrade", async (req: IncomingMessage, socket: Socket, head: Buffer) => {
-    const url = new URL(req.url || "", "http://localhost"); // We don't care about the hostname, we're just using the path to route
-    const path = url.pathname;
+    // An event listener: nothing awaits it, so it must not reject
+    try {
+      const url = new URL(req.url || "", "http://localhost"); // We don't care about the hostname, we're just using the path to route
+      const path = url.pathname;
 
-    // Route to appropriate handler based on path
-    // This path should be something like /webrtc/signaling/device, but due to legacy reasons we have to use `/` for device ws regitstrations
-    if (path === "/") {
-      await handleDeviceSocketRequest(req, socket, head);
-    } else if (path === "/webrtc/signaling/client") {
-      await handleClientSocketRequest(req, socket, head);
-    } else {
-      console.log(`[Webrtc] Unrecognized path: ${path}`);
-      return socket.destroy();
+      // Route to appropriate handler based on path
+      // This path should be something like /webrtc/signaling/device, but due to legacy reasons we have to use `/` for device ws regitstrations
+      if (path === "/") {
+        await handleDeviceSocketRequest(req, socket, head);
+      } else if (path === "/webrtc/signaling/client") {
+        await handleClientSocketRequest(req, socket, head);
+      } else {
+        console.log(`[Webrtc] Unrecognized path: ${path}`);
+        socket.destroy();
+      }
+    } catch (error) {
+      console.error("[Webrtc] Error handling upgrade request:", error);
+      socket.destroy();
     }
   });
 }
@@ -66,50 +83,45 @@ async function handleDeviceSocketRequest(
   socket: Socket,
   head: Buffer,
 ) {
-  try {
-    // Authenticate device
-    const device = await authenticateDeviceRequest(req);
-    if (!device) {
-      return socket.destroy();
-    }
-
-    // Inflight means that the device has connected, a client has connected to that device via HTTP, and they're now doing the signaling dance
-    if (inFlight.has(device.id)) {
-      console.log(
-        `[Device] Device ${device.id} already has an inflight client connection.`,
-      );
-      return socket.destroy();
-    }
-
-    // Handle existing connections for this device
-    if (activeConnections.has(device.id)) {
-      console.log(
-        `[Device] Device ${device.id} already connected. Terminating existing connection.`,
-      );
-
-      const [existingDeviceWs] = activeConnections.get(device.id)!;
-      await new Promise(resolve => {
-        console.log("[Device] Waiting for existing connection to close...");
-        existingDeviceWs.on("close", () => {
-          activeConnections.delete(device.id);
-          console.log("[Device] Existing connection closed.");
-
-          // Now we continue with the new connection
-          resolve(true);
-        });
-
-        existingDeviceWs.terminate();
-      });
-    }
-
-    // Complete the WebSocket upgrade
-    wssDevice.handleUpgrade(req, socket, head, ws => {
-      setupDeviceWebSocket(ws, device, req);
-    });
-  } catch (error) {
-    console.error("Error handling device socket request:", error);
-    socket.destroy();
+  // Authenticate device
+  const device = await authenticateDeviceRequest(req);
+  if (!device) {
+    return socket.destroy();
   }
+
+  // Inflight means that the device has connected, a client has connected to that device via HTTP, and they're now doing the signaling dance
+  if (inFlight.has(device.id)) {
+    console.log(
+      `[Device] Device ${device.id} already has an inflight client connection.`,
+    );
+    return socket.destroy();
+  }
+
+  // Handle existing connections for this device
+  if (activeConnections.has(device.id)) {
+    console.log(
+      `[Device] Device ${device.id} already connected. Terminating existing connection.`,
+    );
+
+    const existingDeviceWs = activeConnections.get(device.id)!.ws;
+    await new Promise(resolve => {
+      console.log("[Device] Waiting for existing connection to close...");
+      existingDeviceWs.on("close", () => {
+        activeConnections.delete(device.id);
+        console.log("[Device] Existing connection closed.");
+
+        // Now we continue with the new connection
+        resolve(true);
+      });
+
+      existingDeviceWs.terminate();
+    });
+  }
+
+  // Complete the WebSocket upgrade
+  wssDevice.handleUpgrade(req, socket, head, ws => {
+    setupDeviceWebSocket(ws, device, req);
+  });
 }
 
 // Authenticate the device connection
@@ -149,12 +161,17 @@ function setupDeviceWebSocket(deviceWs: WebSocket, device: Device, req: Incoming
     (process.env.REAL_IP_HEADER && req.headers[process.env.REAL_IP_HEADER]) ||
     req.socket.remoteAddress;
 
-  const deviceVersion = req.headers["x-app-version"] as string | null;
+  const deviceVersion = (req.headers["x-app-version"] as string | undefined) || null;
+  const rawSku = req.headers["x-device-sku"];
+  const deviceSku = normalizeSku(rawSku);
+  if (rawSku && !deviceSku) {
+    console.log(`[Device] ${id} reported unknown SKU ${JSON.stringify(rawSku)}; ignoring`);
+  }
 
   // Store the connection
-  activeConnections.set(id, [deviceWs, `${ip}`, deviceVersion || null]);
+  activeConnections.set(id, { ws: deviceWs, ip: `${ip}`, version: deviceVersion, sku: deviceSku });
   console.log(
-    `[Device] New connection for device ${id}, with version ${deviceVersion || "unknown"}`,
+    `[Device] New connection for device ${id}, with version ${deviceVersion || "unknown"} and SKU ${deviceSku || "unknown"}`,
   );
 
   // Setup ping/pong for connection health checks
@@ -177,10 +194,9 @@ function setupDeviceWebSocket(deviceWs: WebSocket, device: Device, req: Incoming
     // We check for aliveness every 10s
   }, 10000);
 
-  // Handle errors and connection close
-  deviceWs.on("error", async error => {
+  // Handle errors and connection close. ws emits "close" after "error", so cleanup runs once, there.
+  deviceWs.on("error", error => {
     console.log(`[Device] Error for ${id}:`, error);
-    await cleanup();
   });
 
   deviceWs.on("close", async (code, reason) => {
@@ -244,16 +260,16 @@ async function handleClientSocketRequest(
 // Authenticate the client connection
 async function authenticateClientRequest(req: Request & { session: any }) {
   const session = req.session;
-  const active = getActiveSession(session);
+  const claims = getActiveSession(session);
 
-  if (!active) {
+  if (!claims) {
     console.log("[Client] No active session.");
     return { deviceId: null };
   }
   const token: string = session.id_token;
 
   try {
-    const { sub } = active.claims;
+    const { sub } = claims;
     const url = new URL(req.url || "", "http://localhost");
     const deviceId = url.searchParams.get("id");
 
@@ -291,7 +307,7 @@ function setupClientWebSocket(clientWs: WebSocket, deviceId: string, token: stri
     return clientWs.close();
   }
 
-  const [deviceWs, ip, version] = deviceConn;
+  const { ws: deviceWs, ip, version, sku } = deviceConn;
 
   // If there's an active connection with this device, prevent a new one
   if (inFlight.has(deviceId)) {
@@ -309,7 +325,7 @@ function setupClientWebSocket(clientWs: WebSocket, deviceId: string, token: stri
   clientWs.send(
     JSON.stringify({
       type: "device-metadata",
-      data: { deviceVersion: version },
+      data: { deviceVersion: version, deviceSku: effectiveSku(sku) },
     }),
   );
 

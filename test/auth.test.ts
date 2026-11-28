@@ -1,13 +1,46 @@
-import { describe, it, expect, vi } from "vitest";
-import { Request, Response } from "express";
+import type { Request, Response } from "express";
+import { describe, expect, it, vi } from "vitest";
+
 import * as jose from "jose";
+
 import {
   authenticated,
+  bearerToken,
   getActiveSession,
   SESSION_ABSOLUTE_MAX_AGE_MS,
   SESSION_TOUCH_INTERVAL_MS,
 } from "../src/auth";
 import { UnauthorizedError } from "../src/errors";
+
+describe("bearerToken", () => {
+  const guard = bearerToken("release-sync-secret");
+  const res = {} as Response;
+
+  function request(authorization?: string): Request {
+    return { headers: { authorization } } as unknown as Request;
+  }
+
+  it.each(["Bearer release-sync-secret", "bearer release-sync-secret", "BEARER  release-sync-secret"])(
+    "calls next for %j",
+    authorization => {
+      const next = vi.fn();
+      guard(request(authorization), res, next);
+      expect(next).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    ["no header", undefined],
+    ["wrong token", "Bearer nope"],
+    ["missing scheme", "release-sync-secret"],
+    ["prefix of the token", "Bearer release-sync"],
+    ["token in a different case", "Bearer RELEASE-SYNC-SECRET"],
+  ])("rejects %s without calling next", (_label, authorization) => {
+    const next = vi.fn();
+    expect(() => guard(request(authorization), res, next)).toThrow(UnauthorizedError);
+    expect(next).not.toHaveBeenCalled();
+  });
+});
 
 const HOUR = 60 * 60 * 1000;
 const DAY = 24 * HOUR;
@@ -49,7 +82,7 @@ describe("getActiveSession", () => {
       id_token: token,
       authenticatedAt: Date.now() - 5 * HOUR,
     } as any);
-    expect(active?.claims.email).toBe("user@example.com");
+    expect(active?.email).toBe("user@example.com");
   });
 
   it("expires once the absolute lifetime is exceeded", async () => {

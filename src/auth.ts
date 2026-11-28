@@ -1,10 +1,11 @@
+import { createHash, timingSafeEqual } from "crypto";
 import { type NextFunction, type Request, type Response } from "express";
 import * as jose from "jose";
 import { UnauthorizedError } from "./errors";
 
 const ALLOWED_IDENTITIES = process.env.ALLOWED_IDENTITIES?.split(",")
-  .map(identity => identity.trim().toLowerCase())
-  .filter(Boolean);
+    .map((identity) => identity.trim().toLowerCase())
+    .filter(Boolean);
 
 const getAllowedIdentities = () => {
   if (!ALLOWED_IDENTITIES) return null;
@@ -33,13 +34,10 @@ export const SESSION_ABSOLUTE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
  */
 export const SESSION_TOUCH_INTERVAL_MS = 5 * 60 * 1000;
 
-export interface ActiveSession {
-  /** Claims of the ID token verified by openid-client at sign-in. */
-  claims: jose.JWTPayload & { email?: string };
-}
+type SessionClaims = jose.JWTPayload & { email?: string };
 
 /**
- * Returns the signed-in identity for a session, or null when the session is
+ * Returns the ID token claims of a session, or null when the session is
  * missing, malformed, or past its absolute lifetime.
  *
  * The ID token was verified (signature, issuer, audience) by openid-client in
@@ -50,11 +48,11 @@ export interface ActiveSession {
  */
 export function getActiveSession(
   session: CookieSessionInterfaces.CookieSessionObject | null | undefined,
-): ActiveSession | null {
+): SessionClaims | null {
   const idToken = session?.id_token;
   if (typeof idToken !== "string" || !idToken) return null;
 
-  let claims: jose.JWTPayload;
+  let claims: SessionClaims;
   try {
     claims = jose.decodeJwt(idToken);
   } catch {
@@ -68,16 +66,23 @@ export function getActiveSession(
   if (typeof authenticatedAt !== "number") return null;
   if (Date.now() - authenticatedAt > SESSION_ABSOLUTE_MAX_AGE_MS) return null;
 
-  return { claims };
+  return claims;
 }
 
-export const authenticated = async (req: Request, res: Response, next: NextFunction) => {
-  const active = getActiveSession(req.session);
-  if (!active) throw new UnauthorizedError();
+/** The ID token claims of the session's user; throws UnauthorizedError otherwise. */
+export const verifySession = async (req: Request) => {
+  const payload = getActiveSession(req.session);
+  if (!payload) throw new UnauthorizedError();
 
-  if (!isIdentityAllowed(active.claims.email)) {
+  if (!isIdentityAllowed(payload.email)) {
     throw new UnauthorizedError("Account is not in the allowlist", "account_not_allowed");
   }
+
+  return payload;
+};
+
+export const authenticated = async (req: Request, res: Response, next: NextFunction) => {
+  await verifySession(req);
 
   // Roll the idle timeout while the session is in use.
   const lastActiveAt = req.session!.lastActiveAt;
@@ -89,4 +94,19 @@ export const authenticated = async (req: Request, res: Response, next: NextFunct
   }
 
   next();
+};
+
+const sha256 = (value: string) => createHash("sha256").update(value).digest();
+
+/** Guards a route with one static bearer token, compared in constant time. */
+export const bearerToken = (expected: string) => {
+  const expectedDigest = sha256(expected);
+  return (req: Request, res: Response, next: NextFunction) => {
+    // The scheme name is case-insensitive (RFC 9110); the token is not.
+    const presented = req.headers.authorization?.match(/^Bearer +(.+)$/i)?.[1];
+    if (!presented || !timingSafeEqual(sha256(presented), expectedDigest)) {
+      throw new UnauthorizedError("Invalid bearer token");
+    }
+    next();
+  };
 };
