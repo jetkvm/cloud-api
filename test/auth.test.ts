@@ -8,6 +8,7 @@ import {
   bearerToken,
   getActiveSession,
   SESSION_ABSOLUTE_MAX_AGE_MS,
+  SESSION_IDLE_MAX_AGE_MS,
   SESSION_TOUCH_INTERVAL_MS,
 } from "../src/auth";
 import { UnauthorizedError } from "../src/errors";
@@ -85,18 +86,60 @@ describe("getActiveSession", () => {
     expect(active?.email).toBe("user@example.com");
   });
 
-  it("expires once the absolute lifetime is exceeded", async () => {
+  it("expires once the absolute lifetime is exceeded, even when in constant use", async () => {
     const token = await idToken({ issuedAgoMs: 1 * HOUR });
     const authenticatedAt = Date.now() - SESSION_ABSOLUTE_MAX_AGE_MS - DAY;
-    expect(getActiveSession({ id_token: token, authenticatedAt } as any)).toBeNull();
+    expect(
+      getActiveSession({ id_token: token, authenticatedAt, lastActiveAt: Date.now() } as any),
+    ).toBeNull();
+  });
+
+  it("expires after the idle timeout, whatever the cookie's own expiry says", async () => {
+    const token = await idToken({ issuedAgoMs: 3 * DAY });
+    const authenticatedAt = Date.now() - 3 * DAY;
+
+    // In use an hour ago: still active three days after sign-in.
+    expect(
+      getActiveSession({
+        id_token: token,
+        authenticatedAt,
+        lastActiveAt: Date.now() - HOUR,
+      } as any),
+    ).not.toBeNull();
+
+    // A copied cookie replayed after a day of silence is refused.
+    expect(
+      getActiveSession({
+        id_token: token,
+        authenticatedAt,
+        lastActiveAt: Date.now() - SESSION_IDLE_MAX_AGE_MS - 1,
+      } as any),
+    ).toBeNull();
+  });
+
+  it("treats a session that was never touched as last active at sign-in", async () => {
+    const token = await idToken({ issuedAgoMs: 2 * DAY });
+    expect(
+      getActiveSession({ id_token: token, authenticatedAt: Date.now() - 2 * HOUR } as any),
+    ).not.toBeNull();
+    expect(
+      getActiveSession({ id_token: token, authenticatedAt: Date.now() - 2 * DAY } as any),
+    ).toBeNull();
   });
 
   it("falls back to the token's iat for sessions created before authenticatedAt", async () => {
-    const recent = await idToken({ issuedAgoMs: 2 * DAY });
+    // Such a session has no timestamps at all, so both limits run from iat.
+    const recent = await idToken({ issuedAgoMs: 2 * HOUR });
     expect(getActiveSession({ id_token: recent } as any)).not.toBeNull();
 
+    const idle = await idToken({ issuedAgoMs: 2 * DAY });
+    expect(getActiveSession({ id_token: idle } as any)).toBeNull();
+
+    const kept = await idToken({ issuedAgoMs: 2 * DAY });
+    expect(getActiveSession({ id_token: kept, lastActiveAt: Date.now() } as any)).not.toBeNull();
+
     const ancient = await idToken({ issuedAgoMs: 40 * DAY });
-    expect(getActiveSession({ id_token: ancient } as any)).toBeNull();
+    expect(getActiveSession({ id_token: ancient, lastActiveAt: Date.now() } as any)).toBeNull();
   });
 });
 
@@ -115,6 +158,20 @@ describe("authenticated middleware", () => {
     });
     await run();
     expect(next).toHaveBeenCalledOnce();
+  });
+
+  it("rejects an idle session without reviving it", async () => {
+    const token = await idToken({ issuedAgoMs: 2 * DAY });
+    const stale = Date.now() - SESSION_IDLE_MAX_AGE_MS - 1;
+    const session: Record<string, unknown> = {
+      id_token: token,
+      authenticatedAt: Date.now() - 2 * DAY,
+      lastActiveAt: stale,
+    };
+    const { run, next } = runMiddleware(session);
+    await expect(run()).rejects.toBeInstanceOf(UnauthorizedError);
+    expect(next).not.toHaveBeenCalled();
+    expect(session.lastActiveAt).toBe(stale);
   });
 
   it("rejects a session past the absolute lifetime", async () => {

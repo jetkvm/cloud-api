@@ -22,10 +22,17 @@ export const isIdentityAllowed = (identity?: string | null) => {
 
 /**
  * Hard cap on how long a session may live after sign-in, regardless of
- * activity. The idle timeout is the cookie's `maxAge` (see index.ts), which
- * rolls while the session is in use.
+ * activity.
  */
 export const SESSION_ABSOLUTE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * How long a session may go unused. It is the cookie's `maxAge` (see
+ * index.ts), which rolls while the session is in use, and it is also checked
+ * here against `lastActiveAt`: the cookie's own expiry only binds a browser
+ * that honours it, not a copy of the cookie.
+ */
+export const SESSION_IDLE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 /**
  * cookie-session only re-sends the cookie when the session object changes, so
@@ -38,7 +45,7 @@ type SessionClaims = jose.JWTPayload & { email?: string };
 
 /**
  * Returns the ID token claims of a session, or null when the session is
- * missing, malformed, or past its absolute lifetime.
+ * missing, malformed, idle for too long, or past its absolute lifetime.
  *
  * The ID token was verified (signature, issuer, audience) by openid-client in
  * the OIDC callback, and the session cookie itself is signed with
@@ -65,6 +72,11 @@ export function getActiveSession(
     session?.authenticatedAt ?? (claims.iat && claims.iat * 1000);
   if (typeof authenticatedAt !== "number") return null;
   if (Date.now() - authenticatedAt > SESSION_ABSOLUTE_MAX_AGE_MS) return null;
+
+  // A session that has never been touched was last active when it was made.
+  const lastActiveAt: unknown = session?.lastActiveAt ?? authenticatedAt;
+  if (typeof lastActiveAt !== "number") return null;
+  if (Date.now() - lastActiveAt > SESSION_IDLE_MAX_AGE_MS) return null;
 
   return claims;
 }
