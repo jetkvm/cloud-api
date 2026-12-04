@@ -136,7 +136,7 @@ export const Callback = async (req: express.Request, res: express.Response) => {
       //
       // This check prevents unauthorized adoption and ensures proper ownership transfer.
       // The cost of this check is therefore, that the previous owner has to re-register the device.
-      return res.redirect(`${APP_HOSTNAME}/already-adopted`);
+      return res.redirect(`${APP_HOSTNAME}/devices/already-adopted`);
     }
 
     // Temp Token expires in 5 minutes
