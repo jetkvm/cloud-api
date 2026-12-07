@@ -20,39 +20,73 @@ export const isIdentityAllowed = (identity?: string | null) => {
   return allowedIdentities.has(identityNormalized);
 };
 
-export const verifyToken = async (idToken: string) => {
-  const JWKS = jose.createRemoteJWKSet(
-    new URL("https://www.googleapis.com/oauth2/v3/certs"),
-  );
+/**
+ * Hard cap on how long a session may live after sign-in, regardless of
+ * activity.
+ */
+export const SESSION_ABSOLUTE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
+/**
+ * How long a session may go unused. It is the cookie's `maxAge` (see
+ * index.ts), which rolls while the session is in use, and it is also checked
+ * here against `lastActiveAt`: the cookie's own expiry only binds a browser
+ * that honours it, not a copy of the cookie.
+ */
+export const SESSION_IDLE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * cookie-session only re-sends the cookie when the session object changes, so
+ * to roll the idle timeout we touch `lastActiveAt` — but at most this often, to
+ * avoid a Set-Cookie on every request.
+ */
+export const SESSION_TOUCH_INTERVAL_MS = 5 * 60 * 1000;
+
+type SessionClaims = jose.JWTPayload & { email?: string };
+
+/**
+ * Returns the ID token claims of a session, or null when the session is
+ * missing, malformed, idle for too long, or past its absolute lifetime.
+ *
+ * The ID token was verified (signature, issuer, audience) by openid-client in
+ * the OIDC callback, and the session cookie itself is signed with
+ * COOKIE_SECRET, so the token is not re-verified here. In particular its `exp`
+ * is NOT treated as the session expiry: Google issues ID tokens for about an
+ * hour, and using that as the session lifetime signed everyone out hourly.
+ */
+export function getActiveSession(
+  session: CookieSessionInterfaces.CookieSessionObject | null | undefined,
+): SessionClaims | null {
+  const idToken = session?.id_token;
+  if (typeof idToken !== "string" || !idToken) return null;
+
+  let claims: SessionClaims;
   try {
-    const { payload } = await jose.jwtVerify(idToken, JWKS, {
-      issuer: "https://accounts.google.com",
-      audience: process.env.GOOGLE_CLIENT_ID,
-    });
-
-    return payload;
-  } catch  (e) {
-    console.error(e);
+    claims = jose.decodeJwt(idToken);
+  } catch {
     return null;
   }
-};
 
-/** The verified ID token of the session's user; throws UnauthorizedError otherwise. */
+  // Sessions created before `authenticatedAt` existed fall back to the
+  // token's issue time, which is when the user actually signed in.
+  const authenticatedAt: unknown =
+    session?.authenticatedAt ?? (claims.iat && claims.iat * 1000);
+  if (typeof authenticatedAt !== "number") return null;
+  if (Date.now() - authenticatedAt > SESSION_ABSOLUTE_MAX_AGE_MS) return null;
+
+  // A session that has never been touched was last active when it was made.
+  const lastActiveAt: unknown = session?.lastActiveAt ?? authenticatedAt;
+  if (typeof lastActiveAt !== "number") return null;
+  if (Date.now() - lastActiveAt > SESSION_IDLE_MAX_AGE_MS) return null;
+
+  return claims;
+}
+
+/** The ID token claims of the session's user; throws UnauthorizedError otherwise. */
 export const verifySession = async (req: Request) => {
-  const idToken = req.session?.id_token;
-  if (!idToken) throw new UnauthorizedError();
-
-  const payload = await verifyToken(idToken);
+  const payload = getActiveSession(req.session);
   if (!payload) throw new UnauthorizedError();
-  if (!payload.exp) throw new UnauthorizedError();
 
-  if (new Date(payload.exp * 1000) < new Date()) {
-    throw new UnauthorizedError();
-  }
-
-  const email = (payload as { email?: string }).email;
-  if (!isIdentityAllowed(email)) {
+  if (!isIdentityAllowed(payload.email)) {
     throw new UnauthorizedError("Account is not in the allowlist", "account_not_allowed");
   }
 
@@ -61,6 +95,16 @@ export const verifySession = async (req: Request) => {
 
 export const authenticated = async (req: Request, res: Response, next: NextFunction) => {
   await verifySession(req);
+
+  // Roll the idle timeout while the session is in use.
+  const lastActiveAt = req.session!.lastActiveAt;
+  if (
+    typeof lastActiveAt !== "number" ||
+    Date.now() - lastActiveAt > SESSION_TOUCH_INTERVAL_MS
+  ) {
+    req.session!.lastActiveAt = Date.now();
+  }
+
   next();
 };
 
