@@ -436,6 +436,57 @@ describe("Retrieve handler", () => {
       expect(jsonBody(outOfBucket)).toMatchObject({ appVersion: "2.0.0", systemVersion: "2.0.0" });
     });
 
+    it("offers the release that is rolling out to an out-of-bucket device on a manual check", async () => {
+      // late-adopter hashes to bucket 95, outside the 10% rollout.
+      await createDbReleasePair("2.0.0", 100);
+      await createDbReleasePair("2.1.0", 10);
+
+      const background = createMockResponse();
+      await Retrieve(createMockRequest({ deviceId: "late-adopter" }), background);
+      expect(jsonBody(background)).toMatchObject({ appVersion: "2.0.0", systemVersion: "2.0.0" });
+
+      const manual = createMockResponse();
+      await Retrieve(createMockRequest({ deviceId: "late-adopter", manual: "true" }), manual);
+      expect(jsonBody(manual)).toMatchObject({ appVersion: "2.1.0", systemVersion: "2.1.0" });
+    });
+
+    it("keeps a release at 0% from a manual check", async () => {
+      await createDbReleasePair("2.0.0", 100);
+      await createDbReleasePair("2.1.0", 0);
+
+      const stopped = createMockResponse();
+      await Retrieve(createMockRequest({ deviceId: "late-adopter", manual: "true" }), stopped);
+      expect(jsonBody(stopped)).toMatchObject({ appVersion: "2.0.0", systemVersion: "2.0.0" });
+
+      await testPrisma.release.updateMany({
+        where: { version: "2.1.0" },
+        data: { rolloutPercentage: 1 },
+      });
+      await createDbReleasePair("2.2.0", 0);
+
+      const olderRollout = createMockResponse();
+      await Retrieve(createMockRequest({ deviceId: "late-adopter", manual: "true" }), olderRollout);
+      expect(jsonBody(olderRollout)).toMatchObject({ appVersion: "2.1.0", systemVersion: "2.1.0" });
+    });
+
+    it("keeps the default on a manual check when the release that is rolling out has no build for the SKU", async () => {
+      await createDbRelease("app", "3.2.5", 100, [releaseArtifact("app", "3.2.5", SDMMC_SKU)]);
+      await createDbRelease("app", "3.2.6", 10, [releaseArtifact("app", "3.2.6", DEFAULT_SKU)]);
+      await createDbRelease("system", "3.2.5", 100, [releaseArtifact("system", "3.2.5", SDMMC_SKU)]);
+
+      const res = createMockResponse();
+      await Retrieve(
+        createMockRequest({ deviceId: "late-adopter", sku: SDMMC_SKU, manual: "true" }),
+        res,
+      );
+
+      expect(jsonBody(res)).toMatchObject({
+        appVersion: "3.2.5",
+        appUrl: artifactUrl("app", "3.2.5", SDMMC_SKU),
+        systemVersion: "3.2.5",
+      });
+    });
+
     it("applies app and system rollout independently", async () => {
       await createDbReleasePair("2.4.0", 100);
       await createDbRelease("app", "2.5.0", 100);
@@ -881,6 +932,18 @@ describe("Retrieve handler", () => {
       await expect(
         Retrieve(createMockRequest({ deviceId: "late-adopter", sku: MINI_ETHERNET_SKU }), createMockResponse()),
       ).rejects.toThrow('No mini release is rolled out yet for SKU "jetkvm-mini-ethernet"');
+    });
+
+    it("serves the first staged mini release to an out-of-bucket device on a manual check", async () => {
+      // late-adopter hashes to bucket 95, outside the 10% rollout.
+      await createDbRelease("mini", "1.0.0", 10, miniArtifacts("1.0.0"));
+
+      const res = createMockResponse();
+      await Retrieve(
+        createMockRequest({ deviceId: "late-adopter", sku: MINI_ETHERNET_SKU, manual: "true" }),
+        res,
+      );
+      expect(jsonBody(res)).toMatchObject({ systemVersion: "1.0.0" });
     });
 
     it("fails when no mini release exists for the SKU", async () => {
