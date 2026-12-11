@@ -256,6 +256,7 @@ async function releaseProbes(devices: string[]): Promise<Probe[]> {
 
   for (const sku of skus) {
     for (const deviceId of devices) add(`stable ${sku}`, { deviceId, sku }, true);
+    add(`manual ${sku}`, { deviceId: devices[0], sku, manual: "true" }, true);
     add(`prerelease ${sku}`, { deviceId: devices[0], sku, prerelease: "true" });
 
     for (const { kind } of chains.filter(chain => chain.sku === sku)) {
