@@ -99,6 +99,34 @@ describe("an update check", () => {
     expect((await offered(device(81))).appVersion).toBe("0.5.0");
   });
 
+  it("that a user starts gets the release that is rolling out, whatever its bucket, until the rollout is set to 0%", async () => {
+    await setRollouts({
+      app: { "0.4.0": 100, "0.5.0": 1 },
+      system: { "0.3.0": 100 },
+      mini: { "0.5.3": 100, "0.5.4": 1 },
+    });
+    expect((await offered(device(99))).appVersion).toBe("0.4.0");
+    expect((await offered({ ...device(99), manual: "true" })).appVersion).toBe("0.5.0");
+    expect((await offered(device(99, MINI_ETH))).systemVersion).toBe("0.5.3");
+    expect(
+      (await offered({ ...device(99, MINI_ETH), manual: "true" })).systemVersion,
+    ).toBe("0.5.4");
+    // 0.5.4 has no wireless build
+    expect(
+      (await offered({ ...device(99, MINI_WIFI), manual: "true" })).systemVersion,
+    ).toBe("0.5.3");
+
+    await setRollouts({
+      app: { "0.4.0": 100, "0.5.0": 0 },
+      system: { "0.3.0": 100 },
+      mini: { "0.5.3": 100, "0.5.4": 0 },
+    });
+    expect((await offered({ ...device(99), manual: "true" })).appVersion).toBe("0.4.0");
+    expect(
+      (await offered({ ...device(99, MINI_ETH), manual: "true" })).systemVersion,
+    ).toBe("0.5.3");
+  });
+
   it("never sends a device a file built for other hardware", async () => {
     // 0.5.0 has no SDMMC build; 0.3.0 and 0.2.0 predate the SKU layout and are JetKVM v2 only
     await setRollouts({ app: { "0.4.0": 100, "0.5.0": 100 }, system: { "0.3.0": 100 } });

@@ -59,10 +59,12 @@ type LatestQuery = z.infer<typeof latestQuerySchema>;
 /**
  * Schema for the main Retrieve endpoint.
  * Requires deviceId and includes version constraints.
+ * manual marks a check that a user started.
  */
 const retrieveQuerySchema = z.object({
   deviceId: z.string({ error: "Device ID is required" }).min(1, "Device ID is required"),
   prerelease: queryBoolean(),
+  manual: queryBoolean(),
   appVersion: queryString(),
   systemVersion: queryString(),
   sku: querySku(),
@@ -522,16 +524,18 @@ async function getReleaseByRange(
 }
 
 /**
- * The release a background update check offers: the newest release that is
- * rolling out, if the device is in its bucket and it has a build for the SKU,
- * else the default (the newest 100% release with a build for the SKU). A
- * staged release without a build for the SKU (e.g. a SKU-specific build has
- * not shipped yet) keeps the default rather than 404 the whole request.
+ * The release an update check offers: the newest release that is rolling
+ * out, if it has a build for the SKU and either the device is in its bucket
+ * or a user started the check, else the default (the newest 100% release
+ * with a build for the SKU). A staged release without a build for the SKU
+ * (e.g. a SKU-specific build has not shipped yet) keeps the default rather
+ * than 404 the whole request.
  */
 async function rolledOutRelease(
   prefix: string,
   sku: string,
   deviceId: string,
+  manual: boolean,
 ): Promise<ReleaseMetadata> {
   // Sequential on purpose: when the prefix has no releases at all, the 404
   // from the latest lookup must win over the 500 from the default lookup.
@@ -540,7 +544,8 @@ async function rolledOutRelease(
 
   const useLatest =
     latest.artifacts.length > 0 &&
-    (await isDeviceEligibleForLatestRelease(latest.rolloutPercentage, deviceId));
+    (manual ||
+      (await isDeviceEligibleForLatestRelease(latest.rolloutPercentage, deviceId)));
 
   const chosen = useLatest ? latest : fallback;
   if (!chosen) {
@@ -577,15 +582,15 @@ export async function Retrieve(req: Request, res: Response) {
   }
 
   // A pinned part (appVersion, systemVersion) gets the newest release in its
-  // range, rolled out or not. Every other part follows the rollout, as a
-  // background update check does, so pinning one part never offers an
+  // range, rolled out or not. Every other part follows the rollout, as an
+  // unpinned update check does, so pinning one part never offers an
   // unreleased build of the other.
   const offered: OtaReleases = {};
   await Promise.all(
     artifacts.map(async ({ kind, prefix }) => {
       offered[kind] =
         constraints[kind] === "*"
-          ? await rolledOutRelease(prefix, sku, deviceId)
+          ? await rolledOutRelease(prefix, sku, deviceId, query.manual)
           : dbReleaseToMetadata(await getReleaseByRange(prefix, sku, constraints[kind]), sku);
     }),
   );
