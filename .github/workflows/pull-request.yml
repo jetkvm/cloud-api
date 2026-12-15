@@ -35,7 +35,7 @@ jobs:
     - name: Use Node.js
       uses: actions/setup-node@v4
       with:
-        node-version: v22.23.5
+        node-version: v22.24.0
         cache: 'npm'
         cache-dependency-path: '**/package-lock.json'
 
