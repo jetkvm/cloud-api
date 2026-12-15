@@ -161,8 +161,19 @@ server {
 With this configuration, set `REAL_IP_HEADER=x-real-ip`.
 
 The compose file publishes port 3000 on all network interfaces. If your proxy
-runs on the same server, change the port in `compose.yaml` to
-`"127.0.0.1:3000:3000"`.
+runs on the same server, publish it on the loopback interface only. Create
+`compose.override.yaml` next to `compose.yaml`:
+
+```yaml
+services:
+  app:
+    ports: !override
+      - "127.0.0.1:3000:3000"
+```
+
+Without `!override`, Docker Compose adds this port and keeps `3000:3000`.
+`!override` needs Docker Compose 2.24 or later. Put all your changes in
+`compose.override.yaml`, because an update replaces `compose.yaml`.
 
 ## Update
 
@@ -182,7 +193,8 @@ Each release has a `compose.yaml` with the image version in it.
    docker compose up -d
    ```
 
-The server applies new database migrations when it starts.
+The server applies new database migrations when it starts. Your changes in
+`compose.override.yaml` stay, because the update replaces only `compose.yaml`.
 
 ### Update from the compose file in the repository
 
@@ -245,19 +257,25 @@ the sessions, and the database holds the tokens of your devices.
 
 ### Restore
 
-1. Start only the database:
+1. Stop the server, so that it does not use the database during the restore:
+
+   ```bash
+   docker compose stop app
+   ```
+
+2. Start only the database:
 
    ```bash
    docker compose up -d db
    ```
 
-2. Restore the backup:
+3. Restore the backup:
 
    ```bash
    docker compose exec -T db pg_restore -U jetkvm -d jetkvm --clean --if-exists < jetkvm-cloud.dump
    ```
 
-3. Start the cloud:
+4. If the restore succeeds, start the cloud:
 
    ```bash
    docker compose up -d

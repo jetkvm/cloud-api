@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -11,6 +12,7 @@ import {
 import { createServer as createHttpServer, request, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
 import { api, sha256 } from "./helpers";
 import { spawnApi, startApi } from "./support";
@@ -213,6 +215,12 @@ describe("a self-hosted cloud", () => {
     const absolute = path.join(work, "absolute.txt");
     writeFileSync(absolute, "absolute");
     releases.publish("0.5.10", tarball("0.5.10", ["index.html", absolute]));
+    // One pax header with a size of -512, then the end of the archive
+    const header = Buffer.alloc(512);
+    header.write("pax_global_header", 0);
+    header.write("-0000001000\0", 124);
+    header.write("g", 156);
+    releases.publish("0.5.11", gzipSync(Buffer.concat([header, Buffer.alloc(1024)])));
     releases.files.set(`${archivePath("0.5.30")}.sha256`, Buffer.from(`${"0".repeat(64)}\n`));
     releases.files.set(archivePath("0.5.30"), Buffer.alloc(0));
     await releases.start();
@@ -361,6 +369,7 @@ describe("a self-hosted cloud", () => {
       ["0.5.8", "Unsafe path in tar: ../escape.txt"],
       ["0.5.9", "Tar entry of type 2: passwd"],
       ["0.5.10", "Unsafe path in tar: /"],
+      ["0.5.11", "Broken tar header"],
       ["0.5.30", "larger than 67108864 bytes"],
     ])("is refused when %s %s, and leaves nothing on disk", async (version, reason) => {
       const before = downloaded();
@@ -420,6 +429,7 @@ describe("a self-hosted cloud", () => {
     it("serves the downloaded versions without a new download and removes unfinished unpacks", async () => {
       await stop(cloud);
       mkdirSync(path.join(downloadDir, "v", ".tmp-crashed"));
+      mkdirSync(path.join(bundledDir, "v", ".tmp-bundled"));
       const requests = releases.requests.length;
 
       cloud = await startSelfHosted(releases);
@@ -429,6 +439,8 @@ describe("a self-hosted cloud", () => {
       expect((await cloud.fetch("/v/0.5.5/", { method: "HEAD" })).status).toBe(200);
       expect(releases.requests.length).toBe(requests);
       expect(downloaded()).toEqual(["0.5.5", "0.5.6"]);
+      // UI_DIR is read only: the server leaves it as it is
+      expect(existsSync(path.join(bundledDir, "v", ".tmp-bundled"))).toBe(true);
     });
 
     it("takes a newer downloaded version as the newest", async () => {

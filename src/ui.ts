@@ -39,8 +39,11 @@ function newest(versions: Iterable<string>): string | undefined {
   return semver.rsort([...versions].filter(v => !semver.prerelease(v)))[0];
 }
 
-/** Adds the versions in <dir>/v/ and removes the folders of an unpack that did not finish. */
-function scan(dir: string, found: Map<string, string>) {
+/**
+ * Adds the versions in <dir>/v/. In the download folder, it also removes the
+ * folders of an unpack that did not finish; UI_DIR is read only.
+ */
+function scan(dir: string, found: Map<string, string>, removeUnfinished: boolean) {
   let entries: string[];
   try {
     entries = readdirSync(path.join(dir, "v"));
@@ -49,8 +52,9 @@ function scan(dir: string, found: Map<string, string>) {
   }
   for (const entry of entries) {
     const folder = path.join(dir, "v", entry);
-    if (entry.startsWith(".tmp-")) rmSync(folder, { recursive: true, force: true });
-    else if (isUiVersion(entry) && !found.has(entry)) found.set(entry, folder);
+    if (entry.startsWith(".tmp-")) {
+      if (removeUnfinished) rmSync(folder, { recursive: true, force: true });
+    } else if (isUiVersion(entry) && !found.has(entry)) found.set(entry, folder);
   }
 }
 
@@ -85,7 +89,8 @@ async function untar(tar: Buffer, dir: string) {
         .toString("utf8")
         .replace(/\0.*$/s, "");
     const size = parseInt(text(124, 12).trim() || "0", 8);
-    if (!Number.isSafeInteger(size) || offset + 512 + size > tar.length) {
+    // A negative size would not move on to the next header, so the loop would not end
+    if (!Number.isSafeInteger(size) || size < 0 || offset + 512 + size > tar.length) {
       throw new Error("Broken tar header");
     }
     const type = text(156, 1) || "0";
@@ -135,10 +140,10 @@ export function cloudUi(): RequestHandler | undefined {
   ).replace(/\/+$/, "");
 
   const versions = new Map<string, string>(); // version → its folder
-  if (env.UI_DIR) scan(env.UI_DIR, versions);
+  if (env.UI_DIR) scan(env.UI_DIR, versions, false);
   if (downloadDir) {
     mkdirSync(path.join(downloadDir, "v"), { recursive: true });
-    scan(downloadDir, versions);
+    scan(downloadDir, versions, true);
   }
   if (versions.size === 0 && !downloadDir) return undefined;
   let latest = newest(versions.keys());
