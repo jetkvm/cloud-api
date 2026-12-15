@@ -87,6 +87,16 @@ docker compose up -d
 
 The app will be available on port 3000. Configure a reverse proxy (nginx, Caddy, etc.) for TLS termination.
 
+### Native app sign-in
+
+Native clients can't read the session cookie out of the system browser, so `NATIVE_APP_SCHEMES` lets an app on a registered URL scheme (e.g. `jetpilot`) sign in through the normal login page:
+
+1. The app makes a random code verifier (43 to 128 URL-safe characters) and opens `${APP_HOSTNAME}/login?returnTo=…` in the system browser (passkeys and password managers work there), where `returnTo` is the URL-encoded `jetpilot://auth?code_challenge=<base64url SHA-256 of the verifier>`.
+2. After sign-in, `/oidc/callback` redirects to `jetpilot://auth?code=…` with a single-use code valid for five minutes, and clears the browser session.
+3. The app calls `POST /auth/exchange` with the JSON body `{ "code": "…", "code_verifier": "…" }` and stores the `session` / `session.sig` cookies from the response.
+
+A URL scheme can be registered by more than one app, so the verifier is what ties the code to the app that started sign-in (as in PKCE, RFC 7636). `/auth/exchange` only accepts JSON requests without an `Origin` header, which keeps web pages from using it.
+
 ### Updating
 
 ```bash
