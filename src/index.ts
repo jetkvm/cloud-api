@@ -4,6 +4,7 @@ import cookieSession from "cookie-session";
 import * as jose from "jose";
 import helmet from "helmet";
 import 'dotenv/config';
+import "./env";
 
 import * as Devices from "./devices";
 import * as OIDC from "./oidc";
@@ -14,9 +15,10 @@ import { HttpError } from "./errors";
 import { authenticated, bearerToken } from "./auth";
 import { prisma } from "./db";
 import { oidcSettings } from "./oidc-config";
-import { baseUrl, bucketName, s3Client } from "./s3";
+import { baseUrl, bucketName, r2Configured, s3Client } from "./s3";
 import { createReleaseSyncRunner, scheduleReleaseSync } from "./release-sync";
 import { initializeWebRTCSignaling } from "./webrtc-signaling";
+import { cloudUi } from "./ui";
 
 declare global {
   namespace NodeJS {
@@ -64,6 +66,9 @@ const PORT = process.env.PORT || 3000;
 const app = express();
 app.use(helmet());
 app.disable("x-powered-by");
+
+const ui = cloudUi();
+if (ui) app.use(ui);
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -119,22 +124,29 @@ app.get(
   },
 );
 
-// One sync at a time, shared by the scheduled tick below and the upload
-// script's POST /releases/sync. The route exists only with a token configured.
-const releaseSync = createReleaseSyncRunner({ prisma, s3Client }, { bucketName, baseUrl });
+if (r2Configured) {
+  // One sync at a time, shared by the scheduled tick and the upload script's
+  // POST /releases/sync. The route exists only with a token configured.
+  const releaseSync = createReleaseSyncRunner({ prisma, s3Client }, { bucketName, baseUrl });
 
-app.get("/releases", Releases.Retrieve);
-app.get(
-  "/releases/system_recovery/latest",
-  Releases.RetrieveLatestSystemRecovery,
-);
-app.get("/releases/app/latest", Releases.RetrieveLatestApp);
-if (process.env.RELEASE_SYNC_TOKEN) {
-  app.post(
-    "/releases/sync",
-    bearerToken(process.env.RELEASE_SYNC_TOKEN),
-    Releases.Sync(releaseSync),
+  app.get("/releases", Releases.Retrieve);
+  app.get(
+    "/releases/system_recovery/latest",
+    Releases.RetrieveLatestSystemRecovery,
   );
+  app.get("/releases/app/latest", Releases.RetrieveLatestApp);
+  if (process.env.RELEASE_SYNC_TOKEN) {
+    app.post(
+      "/releases/sync",
+      bearerToken(process.env.RELEASE_SYNC_TOKEN),
+      Releases.Sync(releaseSync),
+    );
+  }
+
+  // Register new R2 releases at the default rollout, now and every 30 minutes.
+  scheduleReleaseSync(releaseSync);
+} else {
+  console.log("R2 is not configured: no /releases routes and no release sync");
 }
 
 app.get("/devices", authenticated, Devices.List);
@@ -242,6 +254,3 @@ const server = app.listen(PORT, () => {
 });
 
 initializeWebRTCSignaling(server);
-
-// Register new R2 releases at the default rollout, now and every 30 minutes.
-scheduleReleaseSync(releaseSync);

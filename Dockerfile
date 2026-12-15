@@ -21,6 +21,12 @@ RUN npx prisma generate \
 FROM base
 ENV NODE_ENV=production
 ENV PORT=3000
+# For the UI builds the server downloads (UI_DOWNLOAD_DIR); a new volume takes its owner from here
+RUN mkdir -p /var/lib/jetkvm/ui && chown node:node /var/lib/jetkvm/ui
+# The cloud UI builds in ui/v/<version>/ of the build context, if any. They
+# change less often than the code, so their layer comes first.
+ENV UI_DIR=/usr/src/app/ui
+COPY ui ./ui
 COPY package.json ./
 COPY prisma ./prisma
 COPY --from=build /usr/src/app/node_modules ./node_modules
@@ -31,4 +37,4 @@ EXPOSE 3000
 HEALTHCHECK --interval=10s --timeout=5s --start-period=20s --retries=3 \
   CMD ["node", "-e", "fetch('http://localhost:' + process.env.PORT + '/healthz').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["node", "dist/index.js"]
+CMD ["sh", "-c", "node_modules/.bin/prisma migrate deploy && exec node dist/index.js"]

@@ -27,6 +27,13 @@ export const s3Mock = mockClient(S3Client);
 // Create a test Prisma client
 export const testPrisma = new PrismaClient();
 
+/** A session ID token that decodes but has no signature. */
+export function unsignedJwt(payload: Record<string, unknown>): string {
+  const encode = (value: unknown) =>
+    Buffer.from(JSON.stringify(value)).toString("base64url");
+  return `${encode({ alg: "none" })}.${encode(payload)}.`;
+}
+
 // Pre-SKU artifacts are jetkvm-v2 only; future SKUs need explicit
 // skus/<sku>/ uploads, registered via scripts/sync-releases.ts.
 const LEGACY_COMPATIBLE_SKUS = ["jetkvm-v2"];

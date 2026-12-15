@@ -1,5 +1,8 @@
 import { HeadObjectCommand, ListObjectsV2Command, S3Client } from "@aws-sdk/client-s3";
 
+/** A self-hosted cloud has no R2, and so no releases: its devices update from JetKVM's servers. */
+export const r2Configured = Boolean(process.env.R2_ENDPOINT);
+
 /** The one R2 client the API process shares between request handlers and background jobs. */
 export const s3Client = new S3Client({
   endpoint: process.env.R2_ENDPOINT!,
