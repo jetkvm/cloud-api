@@ -5,6 +5,7 @@
  */
 
 export const CDN_BASE = "https://cdn.e2e.test";
+export const GOOGLE_CLIENT_ID = "e2e-client-id";
 
 interface FixtureArtifact {
   key: string;

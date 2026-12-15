@@ -13,6 +13,7 @@ import type { TestProject } from "vitest/node";
 import {
   ARTIFACTS,
   CDN_BASE,
+  GOOGLE_CLIENT_ID,
   OTHER_OBJECTS,
   fixtureBody,
   stableVersions,
@@ -178,7 +179,7 @@ export default async function setup(project: TestProject) {
       APP_HOSTNAME: APP_ORIGIN,
       CORS_ORIGINS: APP_ORIGIN,
       COOKIE_SECRET: cookieSecret,
-      GOOGLE_CLIENT_ID: "e2e-client-id",
+      GOOGLE_CLIENT_ID,
       GOOGLE_CLIENT_SECRET: "e2e-client-secret",
       CLOUDFLARE_TURN_ID: "e2e",
       CLOUDFLARE_TURN_TOKEN: "e2e",
