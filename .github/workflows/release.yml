@@ -38,7 +38,7 @@ jobs:
         with:
           ref: v${{ steps.version.outputs.version }}
 
-      # Every stable kvm release from 0.5.0 up that has a cloud UI build
+      # Every stable kvm and JetKVM Mini release from 0.5.0 up that has a cloud UI build
       - name: Download the cloud UI builds
         run: bash scripts/fetch-cloud-ui.sh ui
 
