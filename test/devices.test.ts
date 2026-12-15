@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Request, Response } from "express";
 import { Issuer } from "openid-client";
 
-import { testPrisma, unsignedJwt } from "./setup";
+import { stubGoogleLogin, testPrisma, unsignedJwt } from "./setup";
 
 // webrtc-signaling pulls in src/index.ts (the listening server). Devices only
 // need the connection map, so stub the module with an empty one.
@@ -42,8 +42,7 @@ function mockResponse(): Response & { _json: any } {
 
 describe("device live state", () => {
   beforeEach(async () => {
-    vi.stubEnv("GOOGLE_CLIENT_ID", "devices-test-client-id");
-    vi.stubEnv("GOOGLE_CLIENT_SECRET", "devices-test-client-secret");
+    stubGoogleLogin("devices-test-client-id", "devices-test-client-secret");
     vi.spyOn(Issuer, "discover").mockResolvedValue(
       new Issuer({
         issuer: "https://accounts.google.com",
