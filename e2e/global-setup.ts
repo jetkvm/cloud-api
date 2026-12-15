@@ -1,6 +1,5 @@
-import { spawn, execFile, type ChildProcess } from "node:child_process";
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { createServer } from "node:net";
 import { promisify } from "node:util";
 import {
   CreateBucketCommand,
@@ -9,20 +8,24 @@ import {
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import { PrismaClient } from "@prisma/client";
+import type { JWK } from "jose";
 import type { TestProject } from "vitest/node";
 import {
   ARTIFACTS,
   CDN_BASE,
-  GOOGLE_CLIENT_ID,
+  CLIENT_ID,
+  CLIENT_SECRET,
   OTHER_OBJECTS,
   fixtureBody,
   stableVersions,
 } from "./fixtures";
-import { postSync, putArtifact, s3Client } from "./support";
+import { postSync, putArtifact, s3Client, startApi } from "./support";
+import { createSigningKey, startTestProvider } from "./test-provider";
 
 /**
  * Starts the built API (dist/index.js) the way the container does, against a
- * Postgres database and an S3-compatible bucket that only the e2e run uses.
+ * Postgres database and an S3-compatible bucket that only the e2e run uses,
+ * with the test OIDC provider (test-provider.ts) as its login provider.
  *
  *   E2E_DATABASE_URL  default postgresql://jetkvm:jetkvm@localhost:5432/jetkvm_e2e
  *   E2E_S3_ENDPOINT   default http://127.0.0.1:8333 (SeaweedFS from compose.development.yaml)
@@ -45,6 +48,12 @@ declare module "vitest" {
     cookieSecret: string;
     syncToken: string;
     iceServer: string;
+    /** The settings the API runs with, for tests that start one of their own. */
+    apiEnv: Record<string, string>;
+    /** The test provider's issuer as its discovery document reports it. */
+    oidcIssuer: string;
+    /** The private key the test provider signs ID tokens with. */
+    oidcKey: JWK;
   }
 }
 
@@ -53,17 +62,6 @@ function assertLocal(url: string, what: string) {
   if (!["localhost", "127.0.0.1", "::1"].includes(hostname)) {
     throw new Error(`${what} must point at this machine, got ${hostname}`);
   }
-}
-
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address() as { port: number };
-      server.close(() => resolve(port));
-    });
-    server.on("error", reject);
-  });
 }
 
 /** A new, empty database with every migration applied. */
@@ -119,22 +117,6 @@ async function prepareBucket() {
   ]);
 }
 
-async function waitForHealth(apiUrl: string, server: ChildProcess) {
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    if (server.exitCode !== null || server.signalCode !== null) {
-      throw new Error("The API exited during startup");
-    }
-    try {
-      if ((await fetch(`${apiUrl}/healthz`)).ok) return;
-    } catch {
-      // not listening yet
-    }
-    await new Promise(r => setTimeout(r, 200));
-  }
-  throw new Error("The API did not become healthy");
-}
-
 /** Registers every stable fixture version through the upload script's endpoint. */
 async function registerReleases(apiUrl: string, syncToken: string) {
   for (const settled of stableVersions()) {
@@ -165,40 +147,37 @@ export default async function setup(project: TestProject) {
 
   await Promise.all([prepareDatabase(), prepareBucket()]);
 
-  const port = await freePort();
-  const apiUrl = `http://127.0.0.1:${port}`;
-  const server = spawn(process.execPath, ["dist/index.js"], {
-    env: {
-      PATH: process.env.PATH,
-      // Keep a local .env out of the run
-      DOTENV_CONFIG_PATH: "/dev/null",
-      NODE_ENV: "production",
-      PORT: String(port),
-      DATABASE_URL,
-      API_HOSTNAME: apiUrl,
-      APP_HOSTNAME: APP_ORIGIN,
-      CORS_ORIGINS: APP_ORIGIN,
-      COOKIE_SECRET: cookieSecret,
-      GOOGLE_CLIENT_ID,
-      GOOGLE_CLIENT_SECRET: "e2e-client-secret",
-      CLOUDFLARE_TURN_ID: "e2e",
-      CLOUDFLARE_TURN_TOKEN: "e2e",
-      R2_ENDPOINT: S3_ENDPOINT,
-      R2_ACCESS_KEY_ID: "e2e",
-      R2_SECRET_ACCESS_KEY: "e2e",
-      R2_BUCKET: BUCKET,
-      R2_CDN_URL: CDN_BASE,
-      REAL_IP_HEADER: "x-real-ip",
-      ICE_SERVERS: iceServer,
-      RELEASE_SYNC_TOKEN: syncToken,
-    },
-    stdio: ["ignore", "pipe", "pipe"],
+  const oidcKey = await createSigningKey();
+  const provider = await startTestProvider({
+    clientId: CLIENT_ID,
+    clientSecret: CLIENT_SECRET,
+    key: oidcKey,
   });
 
-  let output = "";
-  server.stdout!.on("data", chunk => (output += chunk));
-  server.stderr!.on("data", chunk => (output += chunk));
-  const log = () => output.split("\n").slice(-40).join("\n");
+  const apiEnv = {
+    DATABASE_URL,
+    APP_HOSTNAME: APP_ORIGIN,
+    CORS_ORIGINS: APP_ORIGIN,
+    COOKIE_SECRET: cookieSecret,
+    // Without the trailing slash that the provider's issuer has
+    OIDC_ISSUER: provider.url,
+    OIDC_CLIENT_ID: CLIENT_ID,
+    OIDC_CLIENT_SECRET: CLIENT_SECRET,
+    CLOUDFLARE_TURN_ID: "e2e",
+    CLOUDFLARE_TURN_TOKEN: "e2e",
+    R2_ENDPOINT: S3_ENDPOINT,
+    R2_ACCESS_KEY_ID: "e2e",
+    R2_SECRET_ACCESS_KEY: "e2e",
+    R2_BUCKET: BUCKET,
+    R2_CDN_URL: CDN_BASE,
+    REAL_IP_HEADER: "x-real-ip",
+    ICE_SERVERS: iceServer,
+    RELEASE_SYNC_TOKEN: syncToken,
+  };
+  const { url: apiUrl, server, log } = await startApi(apiEnv).catch(async error => {
+    await provider.close();
+    throw error;
+  });
 
   let stopping = false;
   let crashed = false;
@@ -210,11 +189,11 @@ export default async function setup(project: TestProject) {
   });
 
   try {
-    await waitForHealth(apiUrl, server);
     await registerReleases(apiUrl, syncToken);
   } catch (error) {
     stopping = true;
     server.kill();
+    await provider.close();
     throw new Error(`${(error as Error).message}:\n${log()}`);
   }
 
@@ -226,10 +205,14 @@ export default async function setup(project: TestProject) {
   project.provide("cookieSecret", cookieSecret);
   project.provide("syncToken", syncToken);
   project.provide("iceServer", iceServer);
+  project.provide("apiEnv", apiEnv);
+  project.provide("oidcIssuer", provider.issuer);
+  project.provide("oidcKey", oidcKey);
 
-  return () => {
+  return async () => {
     stopping = true;
     server.kill("SIGTERM");
+    await provider.close();
     if (crashed) throw new Error("The API exited during the e2e run");
   };
 }

@@ -1,4 +1,4 @@
-import { beforeAll, afterAll, afterEach } from "vitest";
+import { beforeAll, afterAll, afterEach, vi } from "vitest";
 import { mockClient } from "aws-sdk-client-mock";
 import { S3Client } from "@aws-sdk/client-s3";
 import { PrismaClient } from "@prisma/client";
@@ -26,6 +26,18 @@ export const s3Mock = mockClient(S3Client);
 
 // Create a test Prisma client
 export const testPrisma = new PrismaClient();
+
+/**
+ * Login settings that select Google. The OIDC_* settings are cleared, as they
+ * would take priority, for example from .env.development.
+ */
+export function stubGoogleLogin(clientId: string, clientSecret: string) {
+  vi.stubEnv("OIDC_ISSUER", undefined);
+  vi.stubEnv("OIDC_CLIENT_ID", undefined);
+  vi.stubEnv("OIDC_CLIENT_SECRET", undefined);
+  vi.stubEnv("GOOGLE_CLIENT_ID", clientId);
+  vi.stubEnv("GOOGLE_CLIENT_SECRET", clientSecret);
+}
 
 // Pre-SKU artifacts are jetkvm-v2 only; future SKUs need explicit
 // skus/<sku>/ uploads, registered via scripts/sync-releases.ts.

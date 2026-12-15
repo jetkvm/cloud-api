@@ -2,7 +2,6 @@ import * as jose from "jose";
 import { prisma } from "./db";
 import express from "express";
 import {
-  BadRequestError,
   NotFoundError,
   UnauthorizedError,
   UnprocessableEntityError,
@@ -11,6 +10,7 @@ import * as crypto from "crypto";
 import { verifySession } from "./auth";
 import { activeConnections } from "./webrtc-signaling";
 import { effectiveSku } from "./skus";
+import { oidcProvider } from "./oidc-config";
 
 /**
  * Version and SKU are known only while the device holds a signaling
@@ -29,25 +29,19 @@ function liveDeviceState(id: string) {
 
 export const List = async (req: express.Request, res: express.Response) => {
   const idToken = req.session?.id_token;
-  const { iss, sub } = jose.decodeJwt(idToken);
+  const { sub } = jose.decodeJwt(idToken);
 
-  // Authorization server’s identifier for the user
-  const isGoogle = iss === "https://accounts.google.com";
-  if (isGoogle) {
-    const devices = await prisma.device.findMany({
-      where: { user: { googleId: sub } },
-      select: { id: true, name: true, lastSeen: true },
-    });
+  const devices = await prisma.device.findMany({
+    where: { user: { googleId: sub } },
+    select: { id: true, name: true, lastSeen: true },
+  });
 
-    return res.json({
-      devices: devices.map(device => ({
-        ...device,
-        ...liveDeviceState(device.id),
-      })),
-    });
-  } else {
-    throw new BadRequestError("Token is not from Google");
-  }
+  return res.json({
+    devices: devices.map(device => ({
+      ...device,
+      ...liveDeviceState(device.id),
+    })),
+  });
 };
 
 export const Retrieve = async (
@@ -100,6 +94,8 @@ export const Token = async (req: express.Request, res: express.Response) => {
   if ((device?.tempTokenExpiresAt || 0) < new Date())
     throw new UnauthorizedError("Token expired");
 
+  // Discover the provider first, so that a failure does not use up the temp token.
+  const { issuer, clientId } = await oidcProvider();
   const secretToken = crypto.randomBytes(20).toString("hex");
 
   await prisma.device.update({
@@ -107,7 +103,13 @@ export const Token = async (req: express.Request, res: express.Response) => {
     data: { secretToken, tempToken: null, tempTokenExpiresAt: null },
   });
 
-  return res.json({ secretToken, googleClientId: process.env.GOOGLE_CLIENT_ID });
+  // The firmware checks the session tokens against this issuer and client ID.
+  // It needs the issuer exactly as discovered, so not the OIDC_ISSUER setting.
+  return res.json({
+    secretToken,
+    googleClientId: clientId,
+    oidcIssuer: issuer,
+  });
 };
 
 export const Delete = async (

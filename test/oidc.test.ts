@@ -3,11 +3,12 @@ import { Issuer } from "openid-client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Callback, Google } from "../src/oidc";
-import { testPrisma } from "./setup";
+import { stubGoogleLogin, testPrisma } from "./setup";
 
 const googleIssuer = new Issuer({
   issuer: "https://accounts.google.com",
   authorization_endpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+  jwks_uri: "https://www.googleapis.com/oauth2/v3/certs",
 });
 
 function signInRequest(body: Record<string, unknown>): Request {
@@ -23,7 +24,7 @@ async function signInUrl(body: Record<string, unknown>): Promise<URL> {
 
 describe("Google sign-in address", () => {
   beforeEach(() => {
-    vi.stubEnv("GOOGLE_CLIENT_ID", "oidc-test-client-id");
+    stubGoogleLogin("oidc-test-client-id", "oidc-test-client-secret");
     vi.spyOn(Issuer, "discover").mockResolvedValue(googleIssuer);
   });
 
@@ -48,7 +49,7 @@ describe("adoption redirect after the Google sign-in", () => {
   const DEVICE_ID = "oidc-test-device";
 
   beforeEach(() => {
-    vi.stubEnv("GOOGLE_CLIENT_ID", "oidc-test-client-id");
+    stubGoogleLogin("oidc-test-client-id", "oidc-test-client-secret");
     vi.spyOn(Issuer, "discover").mockResolvedValue(googleIssuer);
     const client = googleIssuer.Client.prototype;
     vi.spyOn(client, "callbackParams").mockReturnValue({ code: "code", state: "csrf=csrf-1" });

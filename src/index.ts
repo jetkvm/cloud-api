@@ -13,6 +13,7 @@ import * as Releases from "./releases";
 import { HttpError } from "./errors";
 import { authenticated, bearerToken } from "./auth";
 import { prisma } from "./db";
+import { oidcSettings } from "./oidc-config";
 import { baseUrl, bucketName, s3Client } from "./s3";
 import { createReleaseSyncRunner, scheduleReleaseSync } from "./release-sync";
 import { initializeWebRTCSignaling } from "./webrtc-signaling";
@@ -27,9 +28,13 @@ declare global {
       APP_HOSTNAME: string;
       COOKIE_SECRET: string;
 
-      // We use Google OIDC for authentication
-      GOOGLE_CLIENT_ID: string;
-      GOOGLE_CLIENT_SECRET: string;
+      // The login provider: any OIDC provider, or Google when OIDC_* is not
+      // set. See src/oidc-config.ts and docs/login-providers.md.
+      OIDC_ISSUER?: string;
+      OIDC_CLIENT_ID?: string;
+      OIDC_CLIENT_SECRET?: string;
+      GOOGLE_CLIENT_ID?: string;
+      GOOGLE_CLIENT_SECRET?: string;
 
       // We use Cloudflare STUN & TURN server for cloud users
       CLOUDFLARE_TURN_ID: string;
@@ -103,15 +108,12 @@ app.get(
   authenticated,
   async (req: express.Request, res: express.Response) => {
     const idToken = req.session?.id_token;
-    const { sub, iss, exp, aud, iat, jti, nbf } = jose.decodeJwt(idToken);
+    const { sub } = jose.decodeJwt(idToken);
 
-    let user;
-    if (iss === "https://accounts.google.com") {
-      user = await prisma.user.findUnique({
-        where: { googleId: sub },
-        select: { picture: true, email: true },
-      });
-    }
+    const user = await prisma.user.findUnique({
+      where: { googleId: sub },
+      select: { picture: true, email: true },
+    });
 
     return res.json({ ...user, sub });
   },
@@ -149,6 +151,7 @@ app.post(
   Webrtc.CreateTurnActivity,
 );
 
+app.get("/oidc/config", OIDC.Config);
 app.post("/oidc/google", OIDC.Google);
 app.get("/oidc/callback_o", OIDC.Callback);
 app.get("/oidc/callback", (req, res) => {
@@ -226,6 +229,13 @@ app.use(
     res.status(statusCode).json(payload);
   },
 );
+
+try {
+  oidcSettings();
+} catch (error) {
+  console.error((error as Error).message);
+  process.exit(1);
+}
 
 const server = app.listen(PORT, () => {
   console.log("Server started on port " + PORT);

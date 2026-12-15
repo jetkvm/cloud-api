@@ -2,12 +2,13 @@ import { createHash, timingSafeEqual } from "crypto";
 import { type NextFunction, type Request, type Response } from "express";
 import * as jose from "jose";
 import { UnauthorizedError } from "./errors";
+import { oidcProvider } from "./oidc-config";
 
 const ALLOWED_IDENTITIES = process.env.ALLOWED_IDENTITIES?.split(",")
     .map((identity) => identity.trim().toLowerCase())
     .filter(Boolean);
 
-const getAllowedIdentities = () => {
+export const getAllowedIdentities = () => {
   if (!ALLOWED_IDENTITIES) return null;
   return ALLOWED_IDENTITIES.length > 0 ? new Set(ALLOWED_IDENTITIES) : null;
 };
@@ -21,14 +22,12 @@ export const isIdentityAllowed = (identity?: string | null) => {
 };
 
 export const verifyToken = async (idToken: string) => {
-  const JWKS = jose.createRemoteJWKSet(
-    new URL("https://www.googleapis.com/oauth2/v3/certs"),
-  );
+  const { issuer, clientId, keys } = await oidcProvider();
 
   try {
-    const { payload } = await jose.jwtVerify(idToken, JWKS, {
-      issuer: "https://accounts.google.com",
-      audience: process.env.GOOGLE_CLIENT_ID,
+    const { payload } = await jose.jwtVerify(idToken, keys, {
+      issuer,
+      audience: clientId,
     });
 
     return payload;
@@ -51,7 +50,9 @@ export const verifySession = async (req: Request) => {
     throw new UnauthorizedError();
   }
 
-  const email = (payload as { email?: string }).email;
+  // The login keeps the email in the session. Sessions that older versions of
+  // the cloud created have none; for them, the ID token's email is checked.
+  const email = req.session?.email ?? (payload as { email?: string }).email;
   if (!isIdentityAllowed(email)) {
     throw new UnauthorizedError("Account is not in the allowlist", "account_not_allowed");
   }
