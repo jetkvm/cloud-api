@@ -42,6 +42,7 @@ export const Google = async (req: express.Request, res: express.Response) => {
     // which is stored in the session cookie.
     code_challenge,
     code_challenge_method: "S256",
+    prompt: req.body.deviceId ? "select_account" : undefined,
   });
   return res.redirect(authorizationUrl);
 };
