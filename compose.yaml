@@ -48,7 +48,10 @@ services:
     image: caddy:2
     profiles: [caddy]
     restart: unless-stopped
-    command: caddy reverse-proxy --from ${PUBLIC_URL} --to app:3000
+    environment:
+      PUBLIC_URL: ${PUBLIC_URL}
+    # Without a trailing slash, as caddy refuses an address with a path
+    command: ["sh", "-c", 'exec caddy reverse-proxy --from "$${PUBLIC_URL%/}" --to app:3000']
     ports:
       - "80:80"
       - "443:443"

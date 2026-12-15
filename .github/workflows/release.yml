@@ -53,7 +53,9 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          echo "tags=$IMAGE:$VERSION,$IMAGE:${VERSION%.*},$IMAGE:${VERSION%%.*},$IMAGE:latest" >> "$GITHUB_OUTPUT"
+          refs=$(git ls-remote --tags --refs origin)
+          tags=$(bash scripts/image-tags.sh "$IMAGE" "$VERSION" <<< "$refs")
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
 
       - uses: docker/build-push-action@v6
         with:
