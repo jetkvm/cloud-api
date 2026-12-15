@@ -1,13 +1,13 @@
 // src/webrtc.ts
 
 import { MessageEvent, WebSocket, WebSocketServer } from "ws";
-import * as jose from "jose";
 import { prisma } from "./db";
 import { IncomingMessage } from "http";
 import { Socket } from "node:net";
 import { Device } from "@prisma/client";
 import { Server, ServerResponse } from "node:http";
 import { cookieSessionMiddleware } from ".";
+import { getActiveSession } from "./auth";
 import { effectiveSku, normalizeSku } from "./skus";
 
 export interface DeviceConnection {
@@ -260,15 +260,16 @@ async function handleClientSocketRequest(
 // Authenticate the client connection
 async function authenticateClientRequest(req: Request & { session: any }) {
   const session = req.session;
-  const token = session?.id_token;
+  const claims = getActiveSession(session);
 
-  if (!token) {
-    console.log("[Client] No authentication token.");
+  if (!claims) {
+    console.log("[Client] No active session.");
     return { deviceId: null };
   }
+  const token: string = session.id_token;
 
   try {
-    const { sub } = jose.decodeJwt(token);
+    const { sub } = claims;
     const url = new URL(req.url || "", "http://localhost");
     const deviceId = url.searchParams.get("id");
 

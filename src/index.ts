@@ -11,7 +11,7 @@ import * as Webrtc from "./webrtc";
 import * as Releases from "./releases";
 
 import { HttpError } from "./errors";
-import { authenticated, bearerToken } from "./auth";
+import { authenticated, bearerToken, SESSION_IDLE_MAX_AGE_MS } from "./auth";
 import { prisma } from "./db";
 import { baseUrl, bucketName, s3Client } from "./s3";
 import { createReleaseSyncRunner, scheduleReleaseSync } from "./release-sync";
@@ -78,7 +78,7 @@ export const cookieSessionMiddleware = cookieSession({
   keys: [process.env.COOKIE_SECRET],
   secure: process.env.NODE_ENV === "production",
   sameSite: "strict",
-  maxAge: 24 * 60 * 60 * 1000, // 24 hours
+  maxAge: SESSION_IDLE_MAX_AGE_MS, // 24 hours, also enforced in getActiveSession
 });
 
 app.use(cookieSessionMiddleware);
