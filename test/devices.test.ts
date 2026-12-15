@@ -66,6 +66,7 @@ describe("device live state", () => {
   afterEach(async () => {
     await testPrisma.device.deleteMany({ where: { id: DEVICE_ID } });
     await testPrisma.user.deleteMany({ where: { googleId: GOOGLE_ID } });
+    vi.unstubAllEnvs();
   });
 
   it("issues a secret token and consumes the temp token", async () => {
@@ -75,6 +76,15 @@ describe("device live state", () => {
     expect(res._json.secretToken).toMatch(/^[0-9a-f]{40}$/);
     const device = await testPrisma.device.findUniqueOrThrow({ where: { id: DEVICE_ID } });
     expect(device.tempToken).toBeNull();
+  });
+
+  it("names the Google client ID of this cloud in the token answer", async () => {
+    vi.stubEnv("GOOGLE_CLIENT_ID", "devices-test-client-id");
+
+    const res = mockResponse();
+    await Token(tokenRequest({ tempToken: TEMP_TOKEN }), res);
+
+    expect(res._json.googleClientId).toBe("devices-test-client-id");
   });
 
   it("reports no version or SKU for an offline device", async () => {

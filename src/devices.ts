@@ -107,7 +107,7 @@ export const Token = async (req: express.Request, res: express.Response) => {
     data: { secretToken, tempToken: null, tempTokenExpiresAt: null },
   });
 
-  return res.json({ secretToken });
+  return res.json({ secretToken, googleClientId: process.env.GOOGLE_CLIENT_ID });
 };
 
 export const Delete = async (
