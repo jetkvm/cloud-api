@@ -1,22 +1,17 @@
-import { generators, Issuer } from "openid-client";
+import { generators } from "openid-client";
 import express from "express";
 import { prisma } from "./db";
 import { BadRequestError, UnauthorizedError } from "./errors";
-import { isIdentityAllowed } from "./auth";
+import { getAllowedIdentities, isIdentityAllowed } from "./auth";
 import * as crypto from "crypto";
+import { REDIRECT_URI, oidcProvider } from "./oidc-config";
 
-const API_HOSTNAME = process.env.API_HOSTNAME;
 const APP_HOSTNAME = process.env.APP_HOSTNAME;
-const REDIRECT_URI = `${API_HOSTNAME}/oidc/callback`;
 
-const getGoogleOIDCClient = async () => {
-  const googleIssuer = await Issuer.discover("https://accounts.google.com");
-  return new googleIssuer.Client({
-    client_id: process.env.GOOGLE_CLIENT_ID,
-    client_secret: process.env.GOOGLE_CLIENT_SECRET,
-    redirect_uris: [REDIRECT_URI],
-    response_types: ["code"],
-  });
+/** What the login page needs to know about the provider. */
+export const Config = async (req: express.Request, res: express.Response) => {
+  const { issuer } = await oidcProvider();
+  return res.json({ issuer });
 };
 
 export const Google = async (req: express.Request, res: express.Response) => {
@@ -34,7 +29,7 @@ export const Google = async (req: express.Request, res: express.Response) => {
   const code_challenge = generators.codeChallenge(code_verifier);
   req.session!.code_verifier = code_verifier;
 
-  const client = await getGoogleOIDCClient();
+  const { client } = await oidcProvider();
   const authorizationUrl = client.authorizationUrl({
     scope: "openid email profile",
     state: state.toString(),
@@ -48,7 +43,7 @@ export const Google = async (req: express.Request, res: express.Response) => {
 };
 
 export const Callback = async (req: express.Request, res: express.Response) => {
-  const client = await getGoogleOIDCClient();
+  const { client, clientId } = await oidcProvider();
 
   // Retrieve recognized callback parameters from the request, e.g. code and state
   const params = client.callbackParams(req);
@@ -94,12 +89,26 @@ export const Callback = async (req: express.Request, res: express.Response) => {
     req.session = null;
     throw new BadRequestError("Missing email claim in user info", "missing_email_claim");
   }
+  // With an allowlist, an email that the provider reports as not verified is
+  // refused. The answer is the same for each such email, listed or not, so
+  // that it does not show who is listed.
+  const emailVerified = userInfo.email_verified ?? tokenClaims.email_verified;
+  if (getAllowedIdentities() && emailVerified === false) {
+    req.session = null;
+    throw new UnauthorizedError(
+      "The login provider reports this email as not verified",
+      "email_not_verified",
+    );
+  }
   if (!isIdentityAllowed(userInfo.email)) {
     req.session = null;
     throw new UnauthorizedError("Account is not in the allowlist", "account_not_allowed");
   }
 
   req.session!.id_token = tokenSet.id_token;
+  // Some providers put the email only in the userinfo answer, so the session
+  // keeps it for the allowlist check on each request (verifySession).
+  req.session!.email = userInfo.email;
 
   await prisma.user.upsert({
     where: { googleId: tokenClaims.sub },
@@ -163,7 +172,7 @@ export const Callback = async (req: express.Request, res: express.Response) => {
     url.searchParams.append("tempToken", tempToken);
     url.searchParams.append("deviceId", deviceId);
     url.searchParams.append("oidcGoogle", tokenSet.id_token.toString());
-    url.searchParams.append("clientId", process.env.GOOGLE_CLIENT_ID);
+    url.searchParams.append("clientId", clientId);
     return res.redirect(url.toString());
   }
   return res.redirect(returnTo);

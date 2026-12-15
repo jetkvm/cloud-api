@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Request, Response } from "express";
+import { Issuer } from "openid-client";
 
 import { testPrisma } from "./setup";
 
@@ -47,6 +48,14 @@ function mockResponse(): Response & { _json: any } {
 
 describe("device live state", () => {
   beforeEach(async () => {
+    vi.stubEnv("GOOGLE_CLIENT_ID", "devices-test-client-id");
+    vi.stubEnv("GOOGLE_CLIENT_SECRET", "devices-test-client-secret");
+    vi.spyOn(Issuer, "discover").mockResolvedValue(
+      new Issuer({
+        issuer: "https://accounts.google.com",
+        jwks_uri: "https://www.googleapis.com/oauth2/v3/certs",
+      }),
+    );
     activeConnections.clear();
     const user = await testPrisma.user.upsert({
       where: { googleId: GOOGLE_ID },
@@ -78,13 +87,12 @@ describe("device live state", () => {
     expect(device.tempToken).toBeNull();
   });
 
-  it("names the Google client ID of this cloud in the token answer", async () => {
-    vi.stubEnv("GOOGLE_CLIENT_ID", "devices-test-client-id");
-
+  it("names the Google client ID and issuer of this cloud in the token answer", async () => {
     const res = mockResponse();
     await Token(tokenRequest({ tempToken: TEMP_TOKEN }), res);
 
     expect(res._json.googleClientId).toBe("devices-test-client-id");
+    expect(res._json.oidcIssuer).toBe("https://accounts.google.com");
   });
 
   it("reports no version or SKU for an offline device", async () => {

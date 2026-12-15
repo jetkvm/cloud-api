@@ -81,7 +81,7 @@ describe("routes that need a signed-in user", () => {
   });
 
   it.each(routes)(
-    "%s %s answers 401 to an ID token Google did not sign",
+    "%s %s answers 401 to an ID token the provider did not sign",
     async (method, path) => {
       const cookie = sessionCookie({
         id_token: unsignedIdToken({ sub: "e2e-attacker", email: "a@e2e.test" }),
