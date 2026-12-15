@@ -172,7 +172,7 @@ services:
 ```
 
 Without `!override`, Docker Compose adds this port and keeps `3000:3000`.
-`!override` needs Docker Compose 2.24 or later. Put all your changes in
+`!override` needs Docker Compose 2.24.4 or later. Put all your changes in
 `compose.override.yaml`, because an update replaces `compose.yaml`.
 
 ## Update
