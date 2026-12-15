@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { GOOGLE_CLIENT_ID } from "./fixtures";
 import {
   api,
   closed,
@@ -39,8 +40,9 @@ describe("device registration (POST /devices/token)", () => {
 
     const response = await exchange("temp-1");
     expect(response.status).toBe(200);
-    const { secretToken } = await response.json();
+    const { secretToken, googleClientId } = await response.json();
     expect(secretToken).toMatch(/^[0-9a-f]{40}$/);
+    expect(googleClientId).toBe(GOOGLE_CLIENT_ID);
 
     const device = await db.device.findUniqueOrThrow({ where: { id: "e2e-dev-1" } });
     expect(device).toMatchObject({
