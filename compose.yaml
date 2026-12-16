@@ -21,10 +21,12 @@ services:
       # PostgreSQL 18 and later keep their data in /var/lib/postgresql/<major>/docker
       - postgresql:/var/lib/postgresql
 
-  # Applies the database migrations, then starts the server
   app:
     image: ghcr.io/jetkvm/cloud-api:latest
     restart: unless-stopped
+    # Applies the database migrations, then starts the server. The image itself
+    # starts only the server, as the hosted cloud runs its migrations by hand.
+    command: ["sh", "-c", "node_modules/.bin/prisma migrate deploy && exec node dist/index.js"]
     env_file:
       - .env
     environment:
