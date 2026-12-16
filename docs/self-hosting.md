@@ -33,7 +33,8 @@ address. A PostgreSQL container keeps the data.
    ```
 
    The `app` container applies the database migrations, then starts the
-   server on port 3000.
+   server on port 3000. The image alone starts only the server: without
+   Compose, give it the `command` of `app` in `compose.yaml`.
 
 4. Put a reverse proxy with TLS in front of port 3000. See
    [Reverse proxy](#reverse-proxy).
@@ -194,8 +195,9 @@ Each release has a `compose.yaml` with the image version in it.
    docker compose up -d
    ```
 
-The server applies new database migrations when it starts. Your changes in
-`compose.override.yaml` stay, because the update replaces only `compose.yaml`.
+The `app` container applies new database migrations when it starts. Your
+changes in `compose.override.yaml` stay, because the update replaces only
+`compose.yaml`.
 
 ### Update from the compose file in the repository
 
