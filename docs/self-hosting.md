@@ -67,6 +67,7 @@ The server stops at start with a message that names each missing setting.
 | `ICE_SERVERS` | The STUN servers that the browser and the device use, separated by commas. Empty uses the Cloudflare and Google STUN servers. |
 | `REAL_IP_HEADER` | The header in which your reverse proxy sends the address of the client, in lowercase, such as `x-real-ip`. |
 | `UI_DOWNLOAD_URL` | Where the server downloads UI builds from. The default is `https://github.com/jetkvm/kvm/releases/download`. |
+| `UI_DOWNLOAD_URL_MINI` | Where the server downloads the UI builds of a JetKVM Mini from. The default is `https://github.com/jetkvm/mini/releases/download`. |
 
 These settings are for the hosted JetKVM cloud. Leave them empty:
 
@@ -306,5 +307,10 @@ its firmware, the cloud serves one UI build for each firmware version, under
 - For a firmware version that has no UI build, such as a development build,
   the browser keeps the UI version that it has open.
 
+A JetKVM Mini has its own UI builds, under `/v/<version>-mini/`. The image
+includes the builds of the stable Mini releases that have one. The server
+downloads a newer one from the release `<version>` of the JetKVM Mini GitHub
+repository (the `jetkvm-cloud-ui-<version>-mini.tar.gz` asset), in the same way.
+
 When you open your cloud's address, the server sends you to the newest stable
-UI version that it has.
+UI version that it has. This is never a JetKVM Mini version.

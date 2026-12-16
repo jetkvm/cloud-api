@@ -61,11 +61,11 @@ function tarball(
   return readFileSync(out);
 }
 
-/** Where a kvm release keeps the UI build of a version. */
+/** Where a release keeps the UI build of a version. The tag of a JetKVM Mini release has no -mini. */
 const archivePath = (version: string) =>
-  `/release/${version}/jetkvm-cloud-ui-${version}.tar.gz`;
+  `/release/${version.replace(/-mini$/, "")}/jetkvm-cloud-ui-${version}.tar.gz`;
 
-/** Stands in for github.com/jetkvm/kvm/releases/download, and counts what is asked of it. */
+/** Stands in for github.com/jetkvm/kvm/releases/download (or mini), and counts what is asked of it. */
 class ReleaseServer {
   files = new Map<string, Buffer>();
   requests: string[] = [];
@@ -125,12 +125,13 @@ const settings = () => ({
 });
 
 /** The built API with the settings of compose.yaml: no R2, no Cloudflare, UI builds on disk. */
-async function startSelfHosted(releases: ReleaseServer) {
+async function startSelfHosted(releases: ReleaseServer, miniReleases: ReleaseServer) {
   const started = await startApi({
     ...settings(),
     UI_DIR: bundledDir,
     UI_DOWNLOAD_DIR: downloadDir,
     UI_DOWNLOAD_URL: releases.url,
+    UI_DOWNLOAD_URL_MINI: miniReleases.url,
     // Set, to show that without R2 even a token does not open POST /releases/sync
     RELEASE_SYNC_TOKEN: "self-hosted-e2e",
   });
@@ -188,6 +189,7 @@ describe("startup", () => {
 
 describe("a self-hosted cloud", () => {
   const releases = new ReleaseServer();
+  const miniReleases = new ReleaseServer();
   let cloud: SelfHosted;
 
   beforeAll(async () => {
@@ -224,12 +226,14 @@ describe("a self-hosted cloud", () => {
     releases.files.set(`${archivePath("0.5.30")}.sha256`, Buffer.from(`${"0".repeat(64)}\n`));
     releases.files.set(archivePath("0.5.30"), Buffer.alloc(0));
     await releases.start();
-    cloud = await startSelfHosted(releases);
+    await miniReleases.start();
+    cloud = await startSelfHosted(releases, miniReleases);
   });
 
   afterAll(async () => {
     if (cloud) await stop(cloud);
     releases.server?.close();
+    miniReleases.server?.close();
     rmSync(work, { recursive: true, force: true });
   });
 
@@ -432,7 +436,7 @@ describe("a self-hosted cloud", () => {
       mkdirSync(path.join(bundledDir, "v", ".tmp-bundled"));
       const requests = releases.requests.length;
 
-      cloud = await startSelfHosted(releases);
+      cloud = await startSelfHosted(releases, miniReleases);
       expect(cloud.output()).toContain(
         "Versions on disk: 0.5.0, 0.5.5, 0.5.6, 0.5.13, 0.6.0-rc.1",
       );
@@ -446,6 +450,35 @@ describe("a self-hosted cloud", () => {
     it("takes a newer downloaded version as the newest", async () => {
       releases.publish("0.7.0", tarball("0.7.0"));
       expect((await cloud.fetch("/v/0.7.0/", { method: "HEAD" })).status).toBe(200);
+      const response = await cloud.fetch("/", { headers: html });
+      expect(response.headers.get("location")).toBe("/v/0.7.0/");
+    });
+  });
+
+  describe("a JetKVM Mini version", () => {
+    it.each([
+      ["a release", "0.9.0-mini", "0.9.0"],
+      ["a development firmware", "0.9.1-dev202612101436-mini", "0.9.1-dev202612101436"],
+    ])("of %s comes from the Mini releases, from the tag without -mini", async (_, version, tag) => {
+      miniReleases.publish(version, tarball(version));
+      expect((await cloud.fetch(`/v/${version}/`, { method: "HEAD" })).status).toBe(200);
+      expect(miniReleases.requests).toContain(
+        `/release/${tag}/jetkvm-cloud-ui-${version}.tar.gz.sha256`,
+      );
+      expect(miniReleases.archiveRequests(version)).toBe(1);
+      expect(releases.requests.filter(p => p.includes(tag))).toEqual([]);
+      const page = await cloud.fetch(`/v/${version}/`, { headers: html });
+      expect(await page.text()).toContain(`UI ${version}`);
+    });
+
+    it("leaves a kvm version to the kvm releases", () => {
+      expect(releases.archiveRequests("0.7.0")).toBe(1);
+      expect(miniReleases.requests.filter(p => p.includes("0.7.0"))).toEqual([]);
+    });
+
+    it("is never the newest UI that a page load goes to", async () => {
+      // 0.9.0-mini is on disk and higher than 0.7.0
+      expect(downloaded()).toContain("0.9.0-mini");
       const response = await cloud.fetch("/", { headers: html });
       expect(response.headers.get("location")).toBe("/v/0.7.0/");
     });

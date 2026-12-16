@@ -16,6 +16,8 @@ import semver from "semver";
  *   UI_DIR           builds that come with the image, in <UI_DIR>/v/<version>/; read only
  *   UI_DOWNLOAD_DIR  where a version that is not on disk is downloaded to
  *   UI_DOWNLOAD_URL  where it is downloaded from, the kvm GitHub releases by default
+ *   UI_DOWNLOAD_URL_MINI  the same for a JetKVM Mini version, which ends in -mini;
+ *                    the Mini GitHub releases by default
  *
  * The hosted cloud sets none of them and serves no UI.
  */
@@ -24,6 +26,7 @@ const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
 const MAX_UNPACKED_BYTES = 256 * 1024 * 1024;
 const MAX_PARALLEL_DOWNLOADS = 2;
 const RETRY_FAILED_DOWNLOAD_MS = 10 * 60 * 1000;
+const MINI = "-mini";
 // Paths that a browser opens, but that belong to the API only
 const API_ONLY = /^\/(oidc|healthz|releases)(\/|$)/;
 
@@ -34,7 +37,7 @@ function isUiVersion(version: string): boolean {
   return version.length <= 64 && semver.valid(version) === version;
 }
 
-/** The highest version without a prerelease tag, or undefined. */
+/** The highest version without a prerelease tag, or undefined. A Mini version, such as 0.5.25-mini, has one. */
 function newest(versions: Iterable<string>): string | undefined {
   return semver.rsort([...versions].filter(v => !semver.prerelease(v)))[0];
 }
@@ -135,9 +138,10 @@ async function untar(tar: Buffer, dir: string) {
 export function cloudUi(): RequestHandler | undefined {
   const env = process.env;
   const downloadDir = env.UI_DOWNLOAD_DIR || undefined;
-  const downloadUrl = (
-    env.UI_DOWNLOAD_URL || "https://github.com/jetkvm/kvm/releases/download"
-  ).replace(/\/+$/, "");
+  const releases = (setting: string | undefined, repo: string) =>
+    (setting || `https://github.com/jetkvm/${repo}/releases/download`).replace(/\/+$/, "");
+  const downloadUrl = releases(env.UI_DOWNLOAD_URL, "kvm");
+  const miniDownloadUrl = releases(env.UI_DOWNLOAD_URL_MINI, "mini");
 
   const versions = new Map<string, string>(); // version → its folder
   if (env.UI_DIR) scan(env.UI_DIR, versions, false);
@@ -156,7 +160,11 @@ export function cloudUi(): RequestHandler | undefined {
 
   async function download(version: string, dir: string) {
     const name = `jetkvm-cloud-ui-${version}.tar.gz`;
-    const url = `${downloadUrl}/release/${version}/${name}`;
+    // The UI asks for <version>-mini for a JetKVM Mini. Its release tag has no -mini.
+    const [base, tag] = version.endsWith(MINI)
+      ? [miniDownloadUrl, version.slice(0, -MINI.length)]
+      : [downloadUrl, version];
+    const url = `${base}/release/${tag}/${name}`;
     const sums = await fetchAtMost(`${url}.sha256`, 1024);
     const expected = sums.toString("utf8").trim().split(/\s+/)[0];
     const archive = await fetchAtMost(url, MAX_DOWNLOAD_BYTES);
