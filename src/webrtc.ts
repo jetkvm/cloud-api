@@ -110,6 +110,11 @@ export const CreateIceCredentials = async (
   });
   if (!user) throw new UnauthorizedError();
 
+  // Without Cloudflare TURN (a self-hosted cloud), offer the STUN servers only
+  if (!process.env.CLOUDFLARE_TURN_ID || !process.env.CLOUDFLARE_TURN_TOKEN) {
+    return res.json({ iceServers: { urls: iceServers } });
+  }
+
   const resp = await fetch(
     `https://rtc.live.cloudflare.com/v1/turn/keys/${process.env.CLOUDFLARE_TURN_ID}/credentials/generate`,
     {

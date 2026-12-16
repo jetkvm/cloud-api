@@ -1,0 +1,107 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish, like 1.2.3. The tag v1.2.3 must exist."
+        required: true
+
+permissions:
+  contents: write # attach compose.yaml and env.example to the release
+  packages: write # push the image to ghcr.io
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      IMAGE: ghcr.io/jetkvm/cloud-api
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Read the version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          version="${INPUT_VERSION:-${GITHUB_REF_NAME#v}}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$version is not a version like 1.2.3"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ steps.version.outputs.version }}
+
+      # Every stable kvm release from 0.5.0 up that has a cloud UI build
+      - name: Download the cloud UI builds
+        run: bash scripts/fetch-cloud-ui.sh ui
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          # X.Y, X and latest come later, in the floating-tags job
+          tags: ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Attach compose.yaml and env.example to the release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir release
+          sed "s|image: $IMAGE:latest|image: $IMAGE:$VERSION|" compose.yaml > release/compose.yaml
+          grep -q "image: $IMAGE:$VERSION$" release/compose.yaml
+          cp .env.example release/env.example
+          gh release view "v$VERSION" > /dev/null 2>&1 ||
+            gh release create "v$VERSION" --verify-tag --title "v$VERSION" --notes ""
+          gh release upload "v$VERSION" release/compose.yaml release/env.example --clobber
+
+  floating-tags:
+    needs: image
+    runs-on: ubuntu-latest
+    # One run at a time, and it reads the tags only when it starts. So a run
+    # for an older version cannot move the tags back after a newer one. A
+    # newer run that waits replaces an older one that waits, which is safe.
+    concurrency:
+      group: release-floating-tags
+      cancel-in-progress: false
+    env:
+      IMAGE: ghcr.io/jetkvm/cloud-api
+      VERSION: ${{ needs.image.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.image.outputs.version }}
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Point X.Y, X and latest at this version where it is the newest
+        run: |
+          refs=$(git ls-remote --tags --refs origin)
+          tags=$(bash scripts/image-tags.sh "$IMAGE" "$VERSION" <<< "$refs")
+          for tag in ${tags//,/ }; do
+            if [[ $tag != "$IMAGE:$VERSION" ]]; then
+              docker buildx imagetools create --tag "$tag" "$IMAGE:$VERSION"
+            fi
+          done

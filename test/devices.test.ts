@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Request, Response } from "express";
 import { Issuer } from "openid-client";
 
-import { stubGoogleLogin, testPrisma } from "./setup";
+import { stubGoogleLogin, testPrisma, unsignedJwt } from "./setup";
 
 // webrtc-signaling pulls in src/index.ts (the listening server). Devices only
 // need the connection map, so stub the module with an empty one.
@@ -14,12 +14,6 @@ const { List, Retrieve, Token } = await import("../src/devices");
 const GOOGLE_ID = "devices-test-google-id";
 const DEVICE_ID = "devices-test-device";
 const TEMP_TOKEN = "devices-test-temp-token";
-
-function unsignedJwt(payload: Record<string, unknown>): string {
-  const encode = (value: unknown) =>
-    Buffer.from(JSON.stringify(value)).toString("base64url");
-  return `${encode({ alg: "none" })}.${encode(payload)}.`;
-}
 
 function tokenRequest(body: Record<string, unknown>): Request {
   return { body } as unknown as Request;

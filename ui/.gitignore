@@ -1,0 +1,4 @@
+# Cloud UI builds that the image bundles, as ui/v/<version>/index.html ...
+# scripts/fetch-cloud-ui.sh puts them here. See docs/self-hosting.md.
+*
+!.gitignore

@@ -75,23 +75,26 @@ percentages.
 
 ## Self-Hosting
 
-For self-hosting, use the default compose file which runs the complete stack:
+You can run your own JetKVM cloud. One container serves the API and the web
+UI on one address, and a second container runs the database. You need Docker
+with Compose, a public HTTPS address, and a login provider.
 
 ```bash
-# Copy and configure environment variables
-cp .env.example .env
+mkdir jetkvm-cloud && cd jetkvm-cloud
+curl -fLO https://github.com/jetkvm/cloud-api/releases/latest/download/compose.yaml
+curl -fL -o .env https://github.com/jetkvm/cloud-api/releases/latest/download/env.example
 
-# Start everything (database, migrations, and app)
+# Set PUBLIC_URL, POSTGRES_PASSWORD, COOKIE_SECRET and the login settings
+nano .env
+
 docker compose up -d
 ```
 
-The app will be available on port 3000. Configure a reverse proxy (nginx, Caddy, etc.) for TLS termination.
+The server listens on port 3000. Put a reverse proxy with TLS in front of it,
+or start the included Caddy proxy with `docker compose --profile caddy up -d`.
+Then, on each JetKVM, open **Settings > JetKVM Cloud**, select the **Custom**
+cloud provider, and enter your `PUBLIC_URL` as both the Cloud API URL and the
+Cloud app URL.
 
-### Updating
-
-```bash
-git pull
-docker compose up -d --build
-```
-
-Database migrations run automatically on startup.
+For the settings, updates, backups and the reverse proxy, see
+[docs/self-hosting.md](docs/self-hosting.md).

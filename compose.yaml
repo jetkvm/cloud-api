@@ -1,16 +1,15 @@
+# A self-hosted JetKVM cloud: the API and the web UI on one address, and its
+# database. Set PUBLIC_URL and POSTGRES_PASSWORD in .env (see .env.example),
+# then run "docker compose up -d". See docs/self-hosting.md.
 name: jetkvm-cloud-api
-
-networks:
-  jetkvm:
-    driver: bridge
 
 services:
   db:
-    image: postgres
+    image: postgres:18
     restart: unless-stopped
     environment:
-      POSTGRES_PASSWORD: jetkvm
       POSTGRES_USER: jetkvm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: jetkvm
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U jetkvm -d jetkvm"]
@@ -18,46 +17,50 @@ services:
       timeout: 5s
       retries: 10
       start_period: 5s
-    ports:
-      - "5432:5432"
-    networks:
-      - jetkvm
     volumes:
+      # PostgreSQL 18 and later keep their data in /var/lib/postgresql/<major>/docker
       - postgresql:/var/lib/postgresql
 
-  # Run database migrations before starting the apps
-  app-migrate:
-    build: .
-    env_file:
-      - .env
-    environment:
-      DATABASE_URL: postgres://jetkvm:jetkvm@db:5432/jetkvm
-    depends_on:
-      db:
-        condition: service_healthy
-    command: ["sh", "-c", "npx prisma migrate deploy"]
-    networks:
-      - jetkvm
-    restart: no
-
   app:
-    build: .
+    image: ghcr.io/jetkvm/cloud-api:latest
     restart: unless-stopped
+    # Applies the database migrations, then starts the server. The image itself
+    # starts only the server, as the hosted cloud runs its migrations by hand.
+    command: ["sh", "-c", "node_modules/.bin/prisma migrate deploy && exec node dist/index.js"]
     env_file:
       - .env
     environment:
       PORT: 3000
-      DATABASE_URL: postgres://jetkvm:jetkvm@db:5432/jetkvm
+      DATABASE_URL: postgresql://jetkvm:${POSTGRES_PASSWORD}@db:5432/jetkvm
+      API_HOSTNAME: ${PUBLIC_URL:?Set PUBLIC_URL in .env}
+      APP_HOSTNAME: ${PUBLIC_URL}
+      CORS_ORIGINS: ${PUBLIC_URL}
+      UI_DOWNLOAD_DIR: /var/lib/jetkvm/ui
     depends_on:
       db:
         condition: service_healthy
-      app-migrate:
-        condition: service_completed_successfully
     ports:
       - "3000:3000"
-    networks:
-      - jetkvm
+    volumes:
+      - ui:/var/lib/jetkvm/ui
+
+  # Optional: "docker compose --profile caddy up -d" also gets a TLS certificate
+  # for PUBLIC_URL and serves it on ports 80 and 443
+  caddy:
+    image: caddy:2
+    profiles: [caddy]
+    restart: unless-stopped
+    environment:
+      PUBLIC_URL: ${PUBLIC_URL}
+    # Without a trailing slash, as caddy refuses an address with a path
+    command: ["sh", "-c", 'exec caddy reverse-proxy --from "$${PUBLIC_URL%/}" --to app:3000']
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy:/data
 
 volumes:
   postgresql:
-    driver: local
+  ui:
+  caddy:

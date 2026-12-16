@@ -98,7 +98,7 @@ export async function spawnApi(env: Record<string, string | undefined>, nodeArgs
   const log = () => output.split("\n").slice(-40).join("\n");
   // "close" comes after the output is read, unlike "exit"
   const exited = new Promise<number | null>(resolve => server.on("close", resolve));
-  return { url, server, log, exited };
+  return { url, server, log, output: () => output, exited };
 }
 
 /** spawnApi, then waits until the API answers. */
